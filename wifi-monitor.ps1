@@ -60,10 +60,8 @@ function Connect-WiFiSSID {
     }
     for ($i = 1; $i -le 15; $i++) {
         Start-Sleep -Seconds 2
-        # 網路設定檔可能被 Windows 加上編號（guest_tung 4），名稱後面有「空格＋數字」也算連上
-        if ((Get-NetConnectionProfile -ErrorAction SilentlyContinue).Name -match "^$([regex]::Escape($SSID))( \d+)?$") {
-            return $true
-        }
+        # 不用 Get-NetConnectionProfile：它靠 NlaSvc 服務，服務停掉時永遠查不到，會一直誤判沒連上（2026-12-19 連斷 3 輪）
+        if ((Get-WifiState) -eq "on") { return $true }
     }
     return $false
 }
