@@ -398,7 +398,9 @@ function Test-MonitorRunning {
 function Get-WifiConnected {
     # ponytail: Get-NetConnectionProfile 不需定位權限；netsh 需要
     # 同一個 SSID 連過幾次後，Windows 會把網路設定檔改名成「guest_tung 4」這種帶編號的，後面有「空格＋數字」也算
-    return [bool]((Get-NetConnectionProfile -ErrorAction SilentlyContinue).Name -match "^$([regex]::Escape($script:SSID))( \d+)?$")
+    if ((Get-NetConnectionProfile -ErrorAction SilentlyContinue).Name -match "^$([regex]::Escape($script:SSID))( \d+)?$") { return $true }
+    # 查不到時再問 netsh：NlaSvc 服務停掉時上面永遠是空的（2026-12-19）；沒定位權限的電腦 netsh 拿不到 SSID，就照舊顯示沒連
+    return [regex]::Match(((netsh wlan show interfaces) -join "`n"), "(?m)^\s*SSID\s*:\s*(.+?)\s*$").Groups[1].Value -eq $script:SSID
 }
 
 function Get-TaskRow([string]$Name) {
