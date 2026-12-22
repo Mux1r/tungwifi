@@ -21,7 +21,7 @@ if ($Install) {
     # WakeToRun + StartWhenAvailable：睡眠會叫醒；關機錯過 21:00 就開機後補跑（補跑時預約的是當天，見下面 $day）
     Register-ScheduledTask -TaskName $TaskName -Force -ErrorAction Stop `
         -Trigger (New-ScheduledTaskTrigger -Daily -At '21:00') `
-        -Principal (New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited) `
+        -Principal (New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited) `
         -Settings (New-ScheduledTaskSettingsSet -WakeToRun -StartWhenAvailable `
                         -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew) `
         -Action $action | Out-Null

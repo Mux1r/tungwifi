@@ -125,7 +125,7 @@ function Register-PunchTask {
     # 不提權則非管理員身分也能註冊（Highest 會 Access denied）
     Register-ScheduledTask -TaskName $Name -Action $action -Settings $settings `
         -Trigger (New-ScheduledTaskTrigger -Once -At $At) `
-        -Principal (New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive) `
+        -Principal (New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive) `
         -Force -ErrorAction Stop | Out-Null
 }
 

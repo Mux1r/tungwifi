@@ -20,8 +20,8 @@ if ($Install) {
     # 每小時補一次：程式意外結束時最多一小時內復活（IgnoreNew + Mutex 保證不會跑兩份）
     $hourly = New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Hours 1)
     Register-ScheduledTask -TaskName $TaskName -Force -ErrorAction Stop `
-        -Trigger @((New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME), $hourly) `
-        -Principal (New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited) `
+        -Trigger @((New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"), $hourly) `
+        -Principal (New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited) `
         -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
                         -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew) `
         -Action $action | Out-Null

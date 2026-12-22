@@ -21,11 +21,11 @@ try {
     # 每小時補開那份一啟動就因為已有一份在跑而結束，整點都會閃一下藍色視窗
     Register-ScheduledTask -TaskName $TaskName -Force -ErrorAction Stop `
         -Trigger   @(
-                        (New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME),
+                        (New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"),
                         # 每小時補一次：監控若意外結束，最多一小時內復活（IgnoreNew + Mutex 保證不會跑兩份）
                         (New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Hours 1))
                     ) `
-        -Principal (New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest) `
+        -Principal (New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Highest) `
         -Settings  (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
                         -ExecutionTimeLimit ([TimeSpan]::Zero) `
                         -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 2) `

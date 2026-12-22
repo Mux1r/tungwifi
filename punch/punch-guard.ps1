@@ -21,7 +21,7 @@ if ($Install) {
     $trigger.Repetition.StopAtDurationEnd = $false
     Register-ScheduledTask -TaskName $TaskName -Force -ErrorAction Stop `
         -Trigger $trigger `
-        -Principal (New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited) `
+        -Principal (New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited) `
         -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
                         -StartWhenAvailable -MultipleInstances IgnoreNew) `
         -Action $action | Out-Null

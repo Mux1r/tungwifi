@@ -23,7 +23,7 @@ if ($Install) {
     # 09:00：早上的上班卡大多已經打完，更新壞了離下班卡還有時間處理；06:00 電腦常常還在睡
     Register-ScheduledTask -TaskName $TaskName -Force -ErrorAction Stop `
         -Trigger (New-ScheduledTaskTrigger -Daily -At '09:00') `
-        -Principal (New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited) `
+        -Principal (New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited) `
         -Settings (New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries `
                         -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew) `
         -Action $action | Out-Null

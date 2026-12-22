@@ -27,7 +27,7 @@ if ($Uninstall) {
 }
 
 if ($Install) {
-    $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+    $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
     # 睡眠這張刻意不開 StartWhenAvailable：整晚關機的話，早上開機會把錯過的「睡」補跑，剛開機又被睡掉
     Register-ScheduledTask -TaskName NightSleep -Force -ErrorAction Stop -Principal $principal `
         -Trigger (New-ScheduledTaskTrigger -Daily -At $SleepAt) `
