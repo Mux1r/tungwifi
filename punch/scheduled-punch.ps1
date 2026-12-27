@@ -37,7 +37,7 @@ if ($DryRun) {
     $text = if ($out -match 'RESULT: DRYRUN') {
         "✅ 打卡測試通過`n連線、登入、打卡按鈕均正常（未實際送出）"
     } elseif ($out -match 'RESULT: FAIL login-expired') {
-        "❌ 打卡測試失敗`n原因：打卡網頁登入逾期`n處理：請至控制面板重新掃描 QR Code 登入"
+        "❌ 打卡測試失敗`n原因：打卡網頁登入逾期`n處理：請至控制面板重新登入行動祕書"
     } elseif ($out -match 'RESULT: FAIL no-wifi') {
         "❌ 打卡測試失敗`n原因：無法連線 guest_tung"
     } else {
@@ -60,7 +60,7 @@ $result = if ($verified) { 'ok' } elseif ($out -match 'RESULT: FAIL login-expire
 $text = if ($verified) {
     "✅ ${card}打卡成功`n系統時間：$sysStamp$(if ($retried) { "`n備註：首次失敗，5 分鐘後重試成功" })"
 } elseif ($out -match 'RESULT: FAIL login-expired') {   # 2026-10-19：網頁停在掃 QR Code 登入的頁面
-    "❌ ${card}打卡失敗`n時間：$stamp`n原因：打卡網頁登入逾期`n處理：請重新掃描 QR Code 登入，並手動補打"
+    "❌ ${card}打卡失敗`n時間：$stamp`n原因：打卡網頁登入逾期`n處理：請至控制面板重新登入行動祕書，並手動補打"
 } elseif ($out -match 'RESULT: FAIL no-wifi') {
     "❌ ${card}打卡失敗`n時間：$stamp`n原因：無法連線 guest_tung`n處理：請手動補打"
 } elseif ($fresh) {

@@ -333,6 +333,7 @@ $Icon = @{   # 不叫 $I：PowerShell 變數不分大小寫，會被迴圈的 $i
     Pulse = G 0xE9D9; Clock = G 0xE823; Play = G 0xE768; Stop = G 0xE71A; Bolt = G 0xE945; Search = G 0xE721
     Refresh = G 0xE72C; Photo = G 0xE91B; Send = G 0xE724; Calendar = G 0xE787; Moon = G 0xE708; Sync = G 0xE895
     Undo = G 0xE7A7; Download = G 0xE896; Edit = G 0xE70F; Save = G 0xE74E; Clear = G 0xE894; List = G 0xEA37
+    Qr = G 0xED14; Key = G 0xE8D7
 }
 
 # ══════════════════════════════════════════════════════════════
@@ -504,7 +505,7 @@ function Get-PunchRuns([int]$Days = 60) {
                 $kind = 'fail'
                 $why  = $matches[1].Trim()
                 $info = switch -Regex ($why) {
-                    'login-expired' { '打卡網頁登入過期，要重新掃 QR Code'; break }
+                    'login-expired' { '打卡網頁登入過期，要重新登入'; break }
                     'no-wifi'       { '連不上 guest_tung'; break }
                     'no-chrome'     { '找不到 Chrome'; break }
                     'no-result'     { '沒拿到網頁回應'; break }
@@ -732,7 +733,8 @@ $btnStop  = New-Btn $cardOp "停止監控" 182 46 156 32 $Icon.Stop
 $btnLogin = New-Btn $cardOp "立即登入" 346 46 156 32 $Icon.Bolt
 $btnCheck = New-Btn $cardOp "立即檢查" 510 46 162 32 $Icon.Search
 $btnPunch = New-Btn $cardOp "立即打卡" 18  84 320 32 $Icon.Clock -Accent
-$btnPunchWeb = New-Btn $cardOp "打開打卡網頁（登入用）" 346 84 326 32 $Icon.Globe
+$btnLoginQr = New-Btn $cardOp "行動祕書 QR 登入" 346 84 156 32 $Icon.Qr
+$btnLoginPw = New-Btn $cardOp "行動祕書帳密登入" 510 84 162 32 $Icon.Key
 
 # ── 首頁：上次打卡 ────────────────────────────────────────────
 $cardLast = New-Card $pgHome 24 304 690 72
@@ -1216,23 +1218,31 @@ $btnPunch.Add_Click({
     }
 })
 
-# 用自動打卡同一個 Chrome 設定檔開打卡網頁：登入過期（要重新掃 QR Code）時在這裡登入，之後自動打卡就認得
-$btnPunchWeb.Add_Click({
+# 用自動打卡同一個 Chrome 設定檔開行動祕書（打卡網頁）：登入過期時在這裡登入，之後自動打卡就認得
+function Open-PunchLogin([switch]$Password) {
+    $title = "行動祕書登入"
     # 打卡進行中別開：同一個設定檔的視窗會併進正在被自動操作的 Chrome，打卡結束時也會被一起關掉
     if (Test-ProcRunning 'auto-checkin-v2\.ps1(?!.*-Open)') {   # 排除自己按出來的 -Open
-        [System.Windows.Forms.MessageBox]::Show("正在打卡，等打卡結束（約 1–2 分鐘）再開。", "打開打卡網頁") | Out-Null
+        [System.Windows.Forms.MessageBox]::Show("正在打卡，等打卡結束（約 1–2 分鐘）再開。", $title) | Out-Null
         return
     }
     $p = Start-Process powershell.exe -WindowStyle Hidden -PassThru `
-        -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$script:CheckinScript`" -Open"
-    # 不用 Start-Process -Wait：它會連 Chrome（子程序）一起等。-Open 開完 Chrome 就結束，幾秒內就有結果
-    if ($p.WaitForExit(15000) -and $p.ExitCode -eq 1) {
-        [System.Windows.Forms.MessageBox]::Show("找不到 Chrome，請先安裝 Google Chrome。", "打開打卡網頁") | Out-Null
+        -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$script:CheckinScript`" -Open$(if ($Password) { ' -Password' })"
+    $null = $p.Handle   # 先拿住，不然 PS 5.1 結束後讀不到 ExitCode
+    # 不用 Start-Process -Wait：它會連 Chrome（子程序）一起等。-Open 開完就結束，幾秒內就有結果
+    $done = $p.WaitForExit(25000)
+    if ($done -and $p.ExitCode -eq 1) {
+        [System.Windows.Forms.MessageBox]::Show("找不到 Chrome，請先安裝 Google Chrome。", $title) | Out-Null
         return
     }
+    $how = if (-not $Password) { "在打開的視窗按「開啟掃描」，掃 A000 的登入 QR Code。" }
+           elseif ($done -and $p.ExitCode -eq 0) { "在打開的視窗輸入帳號（t＋員工號）和密碼登入。" }
+           else { "沒有切到帳密畫面。停在「行動登入」的話，連點標題 5 下；已經進到首頁就是登入過了；沒看到新視窗，請先關掉舊的再按一次。" }
     # 自動打卡開始時會強制關掉這個設定檔的 Chrome，沒正常關掉的話剛登入的狀態可能沒存到
-    [System.Windows.Forms.MessageBox]::Show("在打開的視窗用手機掃 QR Code 登入。`n`n登入完請把那個視窗關掉，登入狀態才會存好。", "打開打卡網頁") | Out-Null
-})
+    [System.Windows.Forms.MessageBox]::Show("$how`n`n登入完請把那個視窗關掉，登入狀態才會存好。", $title) | Out-Null
+}
+$btnLoginQr.Add_Click({ Open-PunchLogin })
+$btnLoginPw.Add_Click({ Open-PunchLogin -Password })
 
 $btnCheck.Add_Click({
     $btnCheck.Enabled = $false; $btnCheck.Text = "檢查中..."

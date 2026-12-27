@@ -1,9 +1,10 @@
 ﻿#Requires -Version 5.1
 # ============================================================
 #  自動打卡腳本 v2 - 含 Chrome CDP 自動點擊打卡按鈕
-#  用法: auto-checkin-v2.ps1 [-Silent] [-DryRun] [-Open]
+#  用法: auto-checkin-v2.ps1 [-Silent] [-DryRun] [-Open [-Password]]
 #        平常由 scheduled-punch.ps1 呼叫；-DryRun 只走到「立即打卡」前一步
-#        -Open 只用打卡的 Chrome 設定檔打開打卡網頁讓人登入（控制面板「打開打卡網頁」），不打卡
+#        -Open 只用打卡的 Chrome 設定檔打開打卡網頁讓人登入（控制面板兩顆「行動祕書登入」），不打卡：
+#              停在掃 QR Code 的畫面；加 -Password 直接切到帳密畫面（帳密本人輸入，腳本不碰）
 #        -ProfileDir 改用別人的 Chrome 設定檔（替別的帳號打卡，例如 aemeath-bot 的 Discord /punch）；
 #                    紀錄和截圖改寫到 <設定檔>-logs，不混進這台主人的打卡紀錄（守門員和儀表板認 RESULT: OK）
 # ============================================================
@@ -12,6 +13,7 @@ param(
     [switch]$Silent,
     [switch]$DryRun,
     [switch]$Open,
+    [switch]$Password,
     [string]$ProfileDir,
     [int]$DebugPort   # 好幾個人同時打卡時各用各的埠，不會互相關掉對方的 Chrome；不給照舊 9222／9223
 )
@@ -36,11 +38,89 @@ $TempDir        = "$env:LOCALAPPDATA\tungwifi-punch\chrome"
 $ScreenshotPath = "$PSScriptRoot\checkin-screenshot.png"
 if ($ProfileDir) { $TempDir = $ProfileDir; $ScreenshotPath = "$ProfileDir-logs\checkin-screenshot.png" }
 
+# CDP WebSocket 輔助函數
+function Invoke-CDP {
+    param(
+        [string]$WsUrl,
+        [string]$Method,
+        [hashtable]$Params = @{},
+        [int]$TimeoutSec = 30,
+        [switch]$Quiet   # Browser.close：Chrome 常常回話前就斷線，那不算失敗，別在 log 裡嚇人
+    )
+    # 連線、送出、接收共用一個逾時：原本用 CancellationToken.None，Chrome 不回話 ReceiveAsync 就永遠等下去，
+    # 打卡程序卡著不結束，之後的 /punch 全被當成「已經有一次打卡在進行中」（2026-10-22 別台電腦卡到當機重開）
+    $cts   = [System.Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds($TimeoutSec))
+    $token = $cts.Token
+    $ws    = [System.Net.WebSockets.ClientWebSocket]::new()
+
+    try {
+        # PS 5.1 的 GetResult() 會吐出空的 VoidTaskResult 混進回傳值，要 [void] 掉
+        [void]$ws.ConnectAsync([Uri]$WsUrl, $token).GetAwaiter().GetResult()
+
+        $cmd    = @{ id = 99; method = $Method; params = $Params } | ConvertTo-Json -Depth 10 -Compress
+        $outBuf = [Text.Encoding]::UTF8.GetBytes($cmd)
+        [void]$ws.SendAsync([ArraySegment[byte]]::new($outBuf),
+                      [System.Net.WebSockets.WebSocketMessageType]::Text,
+                      $true, $token).GetAwaiter().GetResult()
+
+        $chunkBuf = [byte[]]::new(65536)   # 64 KB chunk，累積至 EndOfMessage
+        while ($true) {
+            $ms     = [IO.MemoryStream]::new()
+            $result = $null
+            do {
+                $seg    = [ArraySegment[byte]]::new($chunkBuf)
+                $result = $ws.ReceiveAsync($seg, $token).GetAwaiter().GetResult()
+                if ($result.MessageType -eq [System.Net.WebSockets.WebSocketMessageType]::Close) {
+                    if (-not $Quiet) { Write-Host "  CDP $Method：Chrome 關閉了連線" -ForegroundColor Yellow }
+                    return $null
+                }
+                $ms.Write($chunkBuf, 0, $result.Count)
+            } while (-not $result.EndOfMessage)
+            $text = [Text.Encoding]::UTF8.GetString($ms.ToArray())
+            $obj  = $text | ConvertFrom-Json -ErrorAction SilentlyContinue
+            if ($obj -and $obj.id -eq 99) { return $obj }
+        }
+    } catch {
+        # 逾時或斷線只回 $null，讓後面照原本的重試／回報失敗流程走
+        if (-not $Quiet) { Write-Host "  CDP $Method 失敗或逾時（${TimeoutSec}s）: $($_.Exception.Message)" -ForegroundColor Yellow }
+        return $null
+    } finally {
+        try { $ws.CloseAsync([System.Net.WebSockets.WebSocketCloseStatus]::NormalClosure, '', [System.Threading.CancellationToken]::None).Wait(3000) | Out-Null } catch {}
+        $ws.Dispose()
+        $cts.Dispose()
+    }
+}
+
 if ($Open) {
     if (-not $ChromeExe) { Write-Host "找不到 Chrome，請先安裝 Google Chrome。" -ForegroundColor Red; exit 1 }
-    # 不開除錯埠：只是給人登入用，登入狀態存進同一個設定檔，之後自動打卡就認得
-    Start-Process $ChromeExe -ArgumentList "--user-data-dir=`"$TempDir`"", "--app=$PwaUrl", '--no-first-run', '--no-default-browser-check'
-    exit
+    # 只是給人登入用，登入狀態存進同一個設定檔，之後自動打卡就認得
+    $chromeArgs = @("--user-data-dir=`"$TempDir`"", "--app=$PwaUrl", '--no-first-run', '--no-default-browser-check')
+    if (-not $Password) { Start-Process $ChromeExe -ArgumentList $chromeArgs; exit }
+
+    # 帳密登入是醫院登入頁自己有的，連點標題「行動登入」5 下才出現；每點一下會跳提示框，點的時候先關掉、點完還原
+    # 埠跟系統要一個空的，不用 9222：不會跟打卡搶
+    $l = [System.Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $l.Start(); $port = $l.LocalEndpoint.Port; $l.Stop()
+    Start-Process $ChromeExe -ArgumentList ($chromeArgs + "--remote-debugging-port=$port")
+    $formJs = @"
+(() => {
+  if (document.querySelector('.login-form-section')) return 'form';
+  const t = document.querySelector('.page-title');
+  if (!t || !t.textContent.includes('行動登入')) return '';
+  const old = window.alert; window.alert = () => {};
+  try { for (let i = 0; i < 5; i++) t.click(); } finally { window.alert = old; }
+  return '';
+})()
+"@
+    $deadline = (Get-Date).AddSeconds(15)
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 500
+        $page = try { Invoke-RestMethod "http://127.0.0.1:$port/json/list" -TimeoutSec 2 } catch { $null }
+        $page = $page | Where-Object { $_.type -eq 'page' } | Select-Object -First 1
+        if (-not $page) { continue }
+        $r = Invoke-CDP -WsUrl $page.webSocketDebuggerUrl -Method 'Runtime.evaluate' -Params @{ expression = $formJs; returnByValue = $true } -TimeoutSec 5 -Quiet
+        if ($r.result.result.value -eq 'form') { exit 0 }
+    }
+    exit 3   # 視窗開了但沒切成：已經登入、舊視窗還開著、或網頁改版
 }
 
 # 整段過程錄進 data/punch-logs/<年月>.log，截圖也留一份；不然事後只剩一張會被蓋掉的截圖可查
@@ -247,59 +327,6 @@ Start-Sleep -Seconds 2
 # ────────────────────────────────────────────────────────────
 Write-Host "`n[4/4] 開啟打卡系統並自動點擊..." -ForegroundColor Cyan
 
-# CDP WebSocket 輔助函數
-function Invoke-CDP {
-    param(
-        [string]$WsUrl,
-        [string]$Method,
-        [hashtable]$Params = @{},
-        [int]$TimeoutSec = 30,
-        [switch]$Quiet   # Browser.close：Chrome 常常回話前就斷線，那不算失敗，別在 log 裡嚇人
-    )
-    # 連線、送出、接收共用一個逾時：原本用 CancellationToken.None，Chrome 不回話 ReceiveAsync 就永遠等下去，
-    # 打卡程序卡著不結束，之後的 /punch 全被當成「已經有一次打卡在進行中」（2026-10-22 別台電腦卡到當機重開）
-    $cts   = [System.Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds($TimeoutSec))
-    $token = $cts.Token
-    $ws    = [System.Net.WebSockets.ClientWebSocket]::new()
-
-    try {
-        # PS 5.1 的 GetResult() 會吐出空的 VoidTaskResult 混進回傳值，要 [void] 掉
-        [void]$ws.ConnectAsync([Uri]$WsUrl, $token).GetAwaiter().GetResult()
-
-        $cmd    = @{ id = 99; method = $Method; params = $Params } | ConvertTo-Json -Depth 10 -Compress
-        $outBuf = [Text.Encoding]::UTF8.GetBytes($cmd)
-        [void]$ws.SendAsync([ArraySegment[byte]]::new($outBuf),
-                      [System.Net.WebSockets.WebSocketMessageType]::Text,
-                      $true, $token).GetAwaiter().GetResult()
-
-        $chunkBuf = [byte[]]::new(65536)   # 64 KB chunk，累積至 EndOfMessage
-        while ($true) {
-            $ms     = [IO.MemoryStream]::new()
-            $result = $null
-            do {
-                $seg    = [ArraySegment[byte]]::new($chunkBuf)
-                $result = $ws.ReceiveAsync($seg, $token).GetAwaiter().GetResult()
-                if ($result.MessageType -eq [System.Net.WebSockets.WebSocketMessageType]::Close) {
-                    if (-not $Quiet) { Write-Host "  CDP $Method：Chrome 關閉了連線" -ForegroundColor Yellow }
-                    return $null
-                }
-                $ms.Write($chunkBuf, 0, $result.Count)
-            } while (-not $result.EndOfMessage)
-            $text = [Text.Encoding]::UTF8.GetString($ms.ToArray())
-            $obj  = $text | ConvertFrom-Json -ErrorAction SilentlyContinue
-            if ($obj -and $obj.id -eq 99) { return $obj }
-        }
-    } catch {
-        # 逾時或斷線只回 $null，讓後面照原本的重試／回報失敗流程走
-        if (-not $Quiet) { Write-Host "  CDP $Method 失敗或逾時（${TimeoutSec}s）: $($_.Exception.Message)" -ForegroundColor Yellow }
-        return $null
-    } finally {
-        try { $ws.CloseAsync([System.Net.WebSockets.WebSocketCloseStatus]::NormalClosure, '', [System.Threading.CancellationToken]::None).Wait(3000) | Out-Null } catch {}
-        $ws.Dispose()
-        $cts.Dispose()
-    }
-}
-
 # 用這個打卡設定檔開的所有 Chrome（主程序、子程序都會帶設定檔路徑）。
 # 不靠 Start-Process 回傳的那個 PID：同設定檔已有 Chrome 開著時，新開的會把工作交給舊的就自己結束，PID 就對不上了
 function Get-ProfileChrome {
@@ -434,7 +461,7 @@ $login = Invoke-CDP -WsUrl $wsUrl -Method "Runtime.evaluate" -Params @{
 $loginExpired = $login.result.result.value -eq $true
 if ($loginExpired) {
     Write-Host "  RESULT: FAIL login-expired" -ForegroundColor Yellow
-    Write-Host "  打卡網頁的登入過期了，要重新掃 QR Code 登入。" -ForegroundColor Yellow
+    Write-Host "  打卡網頁的登入過期了，要重新登入。" -ForegroundColor Yellow
 }
 # 整次打卡的總期限：每次跟 Chrome 溝通雖然有逾時，但網頁整個沒反應時每步都要等滿，三輪重試可拖到近 20 分鐘，
 # 上班卡要很久才回報。過了期限就不再開新一輪（正在跑的那輪會跑完），5 分鐘後由 scheduled-punch.ps1 整套重來

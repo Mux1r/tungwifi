@@ -22,7 +22,7 @@
    幫我安裝 tungwifi，照這份說明做：https://raw.githubusercontent.com/Mux1r/tungwifi/main/AI-INSTALL.md
    ```
 2. AI 會幫你下載、打開安裝視窗，並一步步帶你回答問題（包括 `guest_tung` 的帳密）、建立自己的 Telegram bot。跳出系統管理員確認時按「是」。
-3. 裝好後，在控制面板按「打開打卡網頁（登入用）」，用手機掃 QR Code 登入，之後就會記住。登入過期時也按這顆重新登入。
+3. 裝好後，在控制面板按「行動祕書 QR 登入」（掃 QR Code）或「行動祕書帳密登入」（沒有鏡頭時用）登入，之後就會記住。登入過期時也按這兩顆重新登入。
 
 不想用 AI，可以照 [INSTALL.md](INSTALL.md) 自己裝。
 
