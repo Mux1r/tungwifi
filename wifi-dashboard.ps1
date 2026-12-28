@@ -1,1491 +1,932 @@
 ﻿#Requires -Version 5.1
-# WiFi 控制台 — 左側選單四頁：首頁（狀態、操作、日誌）、打卡記錄、功能開關、關於與更新
-# 外觀比照 ok-ww 用的 Fluent（Windows 11 設定那種）：圓角卡片、系統強調色、滑動開關，跟著系統深淺色
+# Tung WiFi 控制面板：首頁（狀態、打卡、最近記錄）和設定頁
+# 檔名不要改：大家桌面上的捷徑都指向這支
+# XAML 直接寫在這支裡：自動更新只檢查 .ps1 的語法，畫面跟程式放一起才不會只更新到一半
 
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-[System.Windows.Forms.Application]::EnableVisualStyles()
+# 要在載入 WPF 之前宣告支援高解析度，不然 Windows 會把畫面放大，字會糊
+Add-Type -Namespace Win32 -Name Native -MemberDefinition @"
+[DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr c);
+[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+[DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr h, int a, ref int v, int s);
+"@
+[AppContext]::SetSwitch('Switch.System.Windows.DoNotScaleForDpiChanges', $false)
+try { if (-not [Win32.Native]::SetProcessDpiAwarenessContext([IntPtr](-4))) { [void][Win32.Native]::SetProcessDPIAware() } }
+catch { [void][Win32.Native]::SetProcessDPIAware() }   # Windows 10 1703 以前沒有這個函式
 
-# PS1 用 $PSScriptRoot；EXE 用執行檔所在目錄
-$script:Dir = if ($PSScriptRoot) {
-    $PSScriptRoot
-} elseif ($MyInvocation.MyCommand.Path) {
-    Split-Path -Parent $MyInvocation.MyCommand.Path
-} else {
-    [System.IO.Path]::GetDirectoryName(
-        [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
-    )
-}
-$script:MonitorScript = Join-Path $script:Dir "wifi-monitor.ps1"
-$script:LoginScript   = Join-Path $script:Dir "wifi-login.ps1"
-$script:CheckinScript = Join-Path $script:Dir "punch\auto-checkin-v2.ps1"
-$script:UpdateScript  = Join-Path $script:Dir "update.ps1"
-$script:LogFile       = Join-Path $script:Dir "wifi-monitor.log"
-$script:SettingsFile  = Join-Path $script:Dir "settings.ps1"   # 個人設定，不進 GitHub、自動更新不會蓋掉
-$script:PunchLogDir   = Join-Path $script:Dir "data\punch-logs"
-$script:VersionFile   = Join-Path $script:Dir "data\version.txt"
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 
-$script:TaskSvc = New-Object -ComObject Schedule.Service
-$script:TaskSvc.Connect()
-
-$MonitorTask = "WiFi-AutoLogin-Monitor"
-$PunchTasks  = "PunchIn-Booked", "PunchOut-Booked"   # nightly-book.ps1 每晚建的預約
+$script:Dir = $PSScriptRoot
+. (Join-Path $script:Dir "dashboard-lib.ps1")
 
 # ══════════════════════════════════════════════════════════════
-# 外觀元件：WinForms 本身畫不出圓角和滑動開關，用內建的 C# 編譯自己畫（不用另外裝任何東西）
+# 畫面
 # ══════════════════════════════════════════════════════════════
 
-Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @'
-using System;
-using System.Drawing;
-using System.Drawing.Drawing2D;
-using System.Runtime.InteropServices;
-using System.Drawing.Imaging;
-using System.Windows.Forms;
+$Xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Tung WiFi" Width="720" Height="640" MinWidth="520" MinHeight="460" WindowStartupLocation="CenterScreen"
+        UseLayoutRounding="True" FontFamily="Segoe UI Variable Text, Segoe UI, Microsoft JhengHei UI" FontSize="13.5"
+        Background="{DynamicResource Bg}" Foreground="{DynamicResource Text}">
+  <Window.Resources>
+    <FontFamily x:Key="IconFont">Segoe Fluent Icons, Segoe MDL2 Assets</FontFamily>
+    <Style x:Key="Focus"><Setter Property="Control.Template"><Setter.Value><ControlTemplate>
+      <Border Margin="-3" CornerRadius="19" BorderThickness="1.5" BorderBrush="{DynamicResource Accent}"/>
+    </ControlTemplate></Setter.Value></Setter></Style>
 
-namespace Fluent
-{
-    public static class Theme
-    {
-        public static bool Dark = true;
-        public static Color Window, Stack, Card, Stroke, Text, Text2, Text3, Accent, AccentHover, AccentPressed, AccentText,
-            Control, ControlHover, ControlPressed, ControlStroke, Field, NavHover, NavSel, Disabled;
-        public static Font Body, Icon;
+    <!-- 按鈕共用同一個樣板：外觀由 Background／BorderBrush 決定，滑過和按下疊一層淡色 -->
+    <Style x:Key="Pill" TargetType="Button">
+      <Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/>
+      <Setter Property="Foreground" Value="{DynamicResource Text}"/>
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="BorderBrush" Value="{DynamicResource Line}"/>
+      <Setter Property="Padding" Value="16,0"/>
+      <Setter Property="Height" Value="32"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+        <Grid>
+          <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="16"/>
+          <Border x:Name="over" Background="{DynamicResource Text}" CornerRadius="16" Opacity="0"/>
+          <ContentPresenter Margin="{TemplateBinding Padding}" HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="Center"/>
+        </Grid>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="over" Property="Opacity" Value="0.07"/></Trigger>
+          <Trigger Property="IsPressed" Value="True"><Setter TargetName="over" Property="Opacity" Value="0.14"/></Trigger>
+          <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.5"/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style x:Key="Primary" TargetType="Button" BasedOn="{StaticResource Pill}">
+      <Setter Property="Background" Value="{DynamicResource Accent}"/>
+      <Setter Property="BorderBrush" Value="Transparent"/>
+      <Setter Property="Foreground" Value="{DynamicResource OnAccent}"/>
+    </Style>
+    <Style x:Key="Row" TargetType="Button">
+      <Setter Property="Foreground" Value="{DynamicResource Text}"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+        <Border x:Name="bd" CornerRadius="8" Padding="12,8" Background="Transparent">
+          <ContentPresenter HorizontalAlignment="Stretch" VerticalAlignment="Center"/>
+        </Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="Background" Value="{DynamicResource Hover}"/></Trigger>
+          <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="bd" Property="Background" Value="{DynamicResource Hover}"/></Trigger>
+          <Trigger Property="IsPressed" Value="True"><Setter TargetName="bd" Property="Opacity" Value="0.7"/></Trigger>
+          <Trigger Property="IsEnabled" Value="False"><Setter TargetName="bd" Property="Opacity" Value="0.4"/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style x:Key="Switch" TargetType="CheckBox">
+      <Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="CheckBox">
+        <Grid Width="40" Height="22" Background="Transparent">
+          <Border x:Name="track" CornerRadius="11" Background="{DynamicResource Line}" BorderBrush="{DynamicResource Text3}" BorderThickness="1"/>
+          <Ellipse x:Name="knob" Width="14" Height="14" Fill="{DynamicResource Text2}" HorizontalAlignment="Left" Margin="4,0"/>
+        </Grid>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsChecked" Value="True">
+            <Setter TargetName="track" Property="Background" Value="{DynamicResource Accent}"/>
+            <Setter TargetName="track" Property="BorderBrush" Value="{DynamicResource Accent}"/>
+            <Setter TargetName="knob" Property="Fill" Value="{DynamicResource OnAccent}"/>
+            <Setter TargetName="knob" Property="HorizontalAlignment" Value="Right"/>
+          </Trigger>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="knob" Property="Width" Value="16"/><Setter TargetName="knob" Property="Height" Value="16"/><Setter TargetName="knob" Property="Margin" Value="3,0"/></Trigger>
+          <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.4"/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style TargetType="ComboBoxItem">
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ComboBoxItem">
+        <Border x:Name="bd" CornerRadius="7" Padding="10,5" Background="Transparent"><ContentPresenter/></Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="bd" Property="Background" Value="{DynamicResource Hover}"/></Trigger>
+          <Trigger Property="IsSelected" Value="True"><Setter Property="Foreground" Value="{DynamicResource Accent}"/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style TargetType="ComboBox">
+      <Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/>
+      <Setter Property="Foreground" Value="{DynamicResource Text}"/>
+      <Setter Property="Height" Value="30"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="MaxDropDownHeight" Value="230"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ComboBox">
+        <Grid>
+          <ToggleButton Focusable="False" ClickMode="Press" IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
+            <ToggleButton.Template><ControlTemplate TargetType="ToggleButton">
+              <Border x:Name="bd" CornerRadius="15" BorderThickness="1" BorderBrush="{DynamicResource Line}" Background="Transparent">
+                <TextBlock Text="&#xE70D;" FontFamily="{StaticResource IconFont}" FontSize="9" Foreground="{DynamicResource Text2}" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,12,0"/>
+              </Border>
+              <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="Background" Value="{DynamicResource Hover}"/></Trigger></ControlTemplate.Triggers>
+            </ControlTemplate></ToggleButton.Template>
+          </ToggleButton>
+          <ContentPresenter Content="{TemplateBinding SelectionBoxItem}" IsHitTestVisible="False" VerticalAlignment="Center" Margin="13,0,28,0"/>
+          <Popup x:Name="PART_Popup" IsOpen="{TemplateBinding IsDropDownOpen}" AllowsTransparency="True" Placement="Bottom" PopupAnimation="{DynamicResource {x:Static SystemParameters.ComboBoxPopupAnimationKey}}">
+            <Border Margin="8,4,8,12" MinWidth="{TemplateBinding ActualWidth}" MaxHeight="{TemplateBinding MaxDropDownHeight}" CornerRadius="12" Padding="4" Background="{DynamicResource Glass}" BorderBrush="{DynamicResource Line}" BorderThickness="1">
+              <Border.Effect><DropShadowEffect BlurRadius="12" ShadowDepth="2" Opacity="0.18" Direction="270"/></Border.Effect>
+              <ScrollViewer VerticalScrollBarVisibility="Auto"><ItemsPresenter/></ScrollViewer>
+            </Border>
+          </Popup>
+        </Grid>
+        <ControlTemplate.Triggers><Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.4"/></Trigger></ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style x:Key="Field" TargetType="TextBox">
+      <Setter Property="Foreground" Value="{DynamicResource Text}"/><Setter Property="CaretBrush" Value="{DynamicResource Text}"/>
+      <Setter Property="Width" Value="84"/><Setter Property="Height" Value="30"/><Setter Property="TextAlignment" Value="Right"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="TextBox">
+        <Border x:Name="bd" CornerRadius="15" BorderThickness="1" BorderBrush="{DynamicResource Line}"><ScrollViewer x:Name="PART_ContentHost" Margin="10,0" VerticalAlignment="Center"/></Border>
+        <ControlTemplate.Triggers><Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="bd" Property="BorderBrush" Value="{DynamicResource Accent}"/></Trigger></ControlTemplate.Triggers>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style x:Key="Group" TargetType="Border">
+      <Setter Property="CornerRadius" Value="14"/><Setter Property="Background" Value="{DynamicResource Sheet}"/><Setter Property="BorderBrush" Value="{DynamicResource Line}"/>
+      <Setter Property="BorderThickness" Value="1"/><Setter Property="Padding" Value="18,4"/>
+    </Style>
+    <Style x:Key="Item" TargetType="DockPanel"><Setter Property="Margin" Value="0,11"/></Style>
+    <Style x:Key="Head" TargetType="TextBlock"><Setter Property="Foreground" Value="{DynamicResource Text2}"/><Setter Property="FontSize" Value="12.5"/><Setter Property="Margin" Value="18,18,0,7"/></Style>
+    <Style x:Key="Cut" TargetType="Border"><Setter Property="Height" Value="1"/><Setter Property="Background" Value="{DynamicResource Line}"/></Style>
+    <Style x:Key="Log" TargetType="TextBox">
+      <Setter Property="IsReadOnly" Value="True"/><Setter Property="BorderThickness" Value="0"/><Setter Property="Background" Value="Transparent"/><Setter Property="Foreground" Value="{DynamicResource Text2}"/>
+      <Setter Property="FontSize" Value="12.5"/><Setter Property="MaxHeight" Value="220"/><Setter Property="Margin" Value="0,2,0,12"/><Setter Property="VerticalScrollBarVisibility" Value="Auto"/><Setter Property="TextWrapping" Value="Wrap"/>
+    </Style>
+    <Style x:Key="Dim" TargetType="TextBlock"><Setter Property="Foreground" Value="{DynamicResource Text2}"/><Setter Property="FontSize" Value="12.5"/></Style>
+    <Style x:Key="Rule" TargetType="Border"><Setter Property="Height" Value="1"/><Setter Property="Background" Value="{DynamicResource Line}"/><Setter Property="Margin" Value="12,4"/></Style>
+    <Style TargetType="ScrollBar">
+      <Setter Property="Width" Value="8"/><Setter Property="MinWidth" Value="8"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ScrollBar">
+        <Track x:Name="PART_Track" IsDirectionReversed="True"><Track.Thumb><Thumb><Thumb.Template><ControlTemplate TargetType="Thumb">
+          <Border Margin="2,0" CornerRadius="2" Background="{DynamicResource Text2}" Opacity="0.4"/>
+        </ControlTemplate></Thumb.Template></Thumb></Track.Thumb></Track>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+  </Window.Resources>
 
-        public static GraphicsPath Round(RectangleF r, float rad)
-        {
-            GraphicsPath p = new GraphicsPath();
-            float d = rad * 2;
-            if (d <= 0) { p.AddRectangle(r); return p; }
-            p.AddArc(r.X, r.Y, d, d, 180, 90);
-            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
-            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
-            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
-            p.CloseFigure();
-            return p;
-        }
+  <Grid>
+    <Rectangle Fill="{DynamicResource Glow}" Height="260" VerticalAlignment="Top" IsHitTestVisible="False"/>
+    <Grid x:Name="Main" Margin="20,14,20,18">
+      <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
 
-        [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int val, int size);
-        [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] static extern int SetWindowTheme(IntPtr hwnd, string app, string idList);
+      <!-- 上方膠囊：名稱在左、其他功能在右 -->
+      <Border CornerRadius="21" Height="42" Background="{DynamicResource Glass}" BorderBrush="{DynamicResource Line}" BorderThickness="1" Padding="14,0,5,0">
+        <DockPanel LastChildFill="False">
+          <Button x:Name="BackBtn" Style="{StaticResource Pill}" BorderBrush="Transparent" Padding="8,0,12,0" Margin="-8,0,0,0" VerticalAlignment="Center" Visibility="Collapsed">
+            <StackPanel Orientation="Horizontal"><TextBlock Text="&#xE76B;" FontFamily="{StaticResource IconFont}" FontSize="11" Margin="0,0,7,0" VerticalAlignment="Center"/><TextBlock Text="首頁"/></StackPanel>
+          </Button>
+          <StackPanel x:Name="Brand" Orientation="Horizontal">
+          <Canvas Width="20" Height="20" VerticalAlignment="Center" Margin="0,0,10,0">
+            <Path Stroke="{DynamicResource Accent}" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Data="M2.2,7.2 A11.4,11.4 0 0 1 17.8,7.2 M5,10.4 A7.2,7.2 0 0 1 8,8.6"/>
+            <Ellipse Canvas.Left="7.4" Canvas.Top="8.6" Width="10.4" Height="10.4" Stroke="{DynamicResource Accent}" StrokeThickness="1.6"/>
+            <Path Stroke="{DynamicResource Accent}" StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Data="M12.6,11.4 L12.6,14 L14.4,14.9"/>
+          </Canvas>
+          <TextBlock VerticalAlignment="Center" FontSize="14.5"><Run Text="Tung"/><Run Text=" WiFi" Foreground="{DynamicResource Accent}"/></TextBlock>
+          </StackPanel>
+          <Button x:Name="SetBtn" DockPanel.Dock="Right" Style="{StaticResource Pill}" Width="32" Padding="0" Margin="6,0,0,0" VerticalAlignment="Center" ToolTip="設定" AutomationProperties.Name="設定">
+            <TextBlock Text="&#xE713;" FontFamily="{StaticResource IconFont}" FontSize="14"/>
+          </Button>
+          <Button x:Name="MoreBtn" DockPanel.Dock="Right" Style="{StaticResource Pill}" Padding="12,0" VerticalAlignment="Center">
+            <StackPanel Orientation="Horizontal"><TextBlock Text="更多"/><TextBlock Text="&#xE70D;" FontFamily="{StaticResource IconFont}" FontSize="9" Margin="7,0,0,0" VerticalAlignment="Center"/></StackPanel>
+          </Button>
+        </DockPanel>
+      </Border>
+      <Popup x:Name="More" PlacementTarget="{Binding ElementName=MoreBtn}" Placement="Bottom" HorizontalOffset="-140" VerticalOffset="4" StaysOpen="False" AllowsTransparency="True"
+             PopupAnimation="{DynamicResource {x:Static SystemParameters.MenuPopupAnimationKey}}">
+        <Border Margin="12,4,12,16" Width="212" CornerRadius="14" Padding="5" Background="{DynamicResource Glass}" BorderBrush="{DynamicResource Line}" BorderThickness="1"
+                TextElement.Foreground="{DynamicResource Text}" KeyboardNavigation.DirectionalNavigation="Cycle" KeyboardNavigation.TabNavigation="Cycle">
+          <Border.Effect><DropShadowEffect BlurRadius="14" ShadowDepth="2" Opacity="0.18" Direction="270"/></Border.Effect>
+          <StackPanel x:Name="MoreItems">
+            <Button x:Name="MiLogin" Style="{StaticResource Row}" Content="登入 WiFi"/>
+            <Button x:Name="MiNet" Style="{StaticResource Row}" Content="檢查網路"/>
+            <Button x:Name="MiMonitor" Style="{StaticResource Row}" Content="停止監控"/>
+            <Border Style="{StaticResource Rule}"/>
+            <Button x:Name="MiQr" Style="{StaticResource Row}" Content="行動祕書 QR 登入"/>
+            <Button x:Name="MiPw" Style="{StaticResource Row}" Content="行動祕書帳密登入"/>
+          </StackPanel>
+        </Border>
+      </Popup>
 
-        // 標題列跟著深色（Windows 10 1809 以後才有，舊系統呼叫失敗就算了）
-        public static void StyleWindow(Form f)
-        {
-            try { int v = Dark ? 1 : 0; DwmSetWindowAttribute(f.Handle, 20, ref v, 4); } catch { }
-        }
-        // 捲軸也換成深色
-        public static void DarkScroll(Control c)
-        {
-            try { if (Dark) SetWindowTheme(c.Handle, "DarkMode_Explorer", null); } catch { }
-        }
-        // 下拉選單換成深色（展開的清單和箭頭）
-        public static void DarkCombo(Control c)
-        {
-            try { if (Dark) SetWindowTheme(c.Handle, "DarkMode_CFD", null); } catch { }
-        }
-        // 標誌：Lucide 的 calendar-clock（24 格、圓頭線條）；app.ico 也是用同一組座標畫的
-        public static void DrawLogo(Graphics g, RectangleF r, Color c, float stroke)
-        {
-            float s = r.Width / 24f; float x = r.X, y = r.Y;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            using (Pen p = new Pen(c, stroke * s))
-            {
-                p.StartCap = LineCap.Round; p.EndCap = LineCap.Round; p.LineJoin = LineJoin.Round;
-                using (GraphicsPath f = new GraphicsPath())   // 日曆外框：右上缺一角讓給時鐘
-                {
-                    f.AddLine(x + 21 * s, y + 7.5f * s, x + 21 * s, y + 6 * s);
-                    f.AddArc(x + 17 * s, y + 4 * s, 4 * s, 4 * s, 0, -90);
-                    f.AddLine(x + 19 * s, y + 4 * s, x + 5 * s, y + 4 * s);
-                    f.AddArc(x + 3 * s, y + 4 * s, 4 * s, 4 * s, 270, -90);
-                    f.AddLine(x + 3 * s, y + 6 * s, x + 3 * s, y + 20 * s);
-                    f.AddArc(x + 3 * s, y + 18 * s, 4 * s, 4 * s, 180, -90);
-                    f.AddLine(x + 5 * s, y + 22 * s, x + 8.5f * s, y + 22 * s);
-                    g.DrawPath(p, f);
-                }
-                g.DrawLine(p, x + 16 * s, y + 2 * s, x + 16 * s, y + 6 * s);
-                g.DrawLine(p, x + 8 * s, y + 2 * s, x + 8 * s, y + 6 * s);
-                g.DrawLine(p, x + 3 * s, y + 10 * s, x + 8 * s, y + 10 * s);
-                g.DrawEllipse(p, x + 10 * s, y + 10 * s, 12 * s, 12 * s);
-                g.DrawLines(p, new PointF[] { new PointF(x + 17.5f * s, y + 17.5f * s), new PointF(x + 16 * s, y + 16.3f * s), new PointF(x + 16 * s, y + 14 * s) });
-            }
-        }
-        public static void Buffer(Control c)
-        {
-            typeof(Control).GetProperty("DoubleBuffered", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).SetValue(c, true, null);
-        }
-    }
+      <Grid x:Name="Home" Grid.Row="1">
+      <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+      <!-- 現在的狀態：一句話，有問題時旁邊直接給解法 -->
+      <DockPanel Margin="14,24,6,0">
+        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+          <Button x:Name="FixBtn" Style="{StaticResource Pill}" Height="36" Margin="0,0,8,0" Visibility="Collapsed"/>
+          <Button x:Name="PunchBtn" Style="{StaticResource Primary}" Height="36" Padding="22,0" Content="立即打卡"/>
+        </StackPanel>
+        <Ellipse x:Name="Dot" Width="9" Height="9" VerticalAlignment="Top" Margin="0,10,12,0" Fill="{DynamicResource Text3}"/>
+        <StackPanel>
+          <TextBlock x:Name="Headline" FontSize="21" Text="正在讀取狀態…" TextTrimming="CharacterEllipsis" AutomationProperties.LiveSetting="Polite"/>
+          <TextBlock x:Name="Subline" Style="{StaticResource Dim}" Margin="0,4,0,0" TextWrapping="Wrap"/>
+        </StackPanel>
+      </DockPanel>
 
-    public abstract class Drawn : Control
-    {
-        protected bool hover, down;
-        protected Drawn()
-        {
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
-                     ControlStyles.ResizeRedraw | ControlStyles.SupportsTransparentBackColor, true);
-            BackColor = Color.Transparent;
-            Cursor = Cursors.Hand;
-            Font = Theme.Body;
-        }
-        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
-        protected override void OnMouseLeave(EventArgs e) { hover = false; down = false; Invalidate(); base.OnMouseLeave(e); }
-        protected override void OnMouseDown(MouseEventArgs e) { down = true; Invalidate(); base.OnMouseDown(e); }
-        protected override void OnMouseUp(MouseEventArgs e) { down = false; Invalidate(); base.OnMouseUp(e); }
-        protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
-        protected override void OnTextChanged(EventArgs e) { Invalidate(); base.OnTextChanged(e); }
-    }
+      <!-- 今天的時間軸 -->
+      <StackPanel Grid.Row="1" Margin="14,24,14,0">
+        <Canvas x:Name="Day" Height="46"/>
+        <DockPanel Margin="0,6,0,0">
+          <TextBlock x:Name="NextText" DockPanel.Dock="Right" Style="{StaticResource Dim}"/>
+          <TextBlock x:Name="LastText" Style="{StaticResource Dim}" TextTrimming="CharacterEllipsis" Margin="0,0,16,0"/>
+        </DockPanel>
+      </StackPanel>
 
-    // 圓角卡片；裡面的 Label 背景設透明就會透出卡片顏色
-    public class Card : Panel
-    {
-        public int Radius = 6;
-        public Color Fill = Color.Empty;
-        public bool Border = true;
-        public Card()
-        {
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
-                     ControlStyles.ResizeRedraw | ControlStyles.SupportsTransparentBackColor, true);
-            BackColor = Color.Transparent;
-        }
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            using (GraphicsPath p = Theme.Round(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), Radius))
-            using (SolidBrush b = new SolidBrush(Fill.IsEmpty ? Theme.Card : Fill))
-            {
-                g.FillPath(b, p);
-                if (Border) using (Pen pen = new Pen(Theme.Stroke)) g.DrawPath(pen, p);
-            }
-            base.OnPaint(e);
-        }
-    }
+      <!-- 最近的打卡 -->
+      <Border Grid.Row="2" Margin="0,18,0,0" CornerRadius="14" Background="{DynamicResource Sheet}" BorderBrush="{DynamicResource Line}" BorderThickness="1" Padding="6">
+        <Grid>
+          <TextBlock x:Name="Empty" Style="{StaticResource Dim}" Text="還沒有打卡記錄" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed"/>
+          <ScrollViewer VerticalScrollBarVisibility="Auto" Focusable="False">
+            <ItemsControl x:Name="Runs" Focusable="False"><ItemsControl.ItemTemplate><DataTemplate>
+              <Button Style="{StaticResource Row}" Tag="{Binding}" AutomationProperties.Name="{Binding Label}">
+                <Grid>
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="112"/><ColumnDefinition Width="62"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <TextBlock Text="{Binding When}"/>
+                  <TextBlock x:Name="kind" Grid.Column="1" Text="{Binding KindText}" Foreground="{DynamicResource Text2}"/>
+                  <TextBlock Grid.Column="2" Text="{Binding Info}" Foreground="{DynamicResource Text2}" TextTrimming="CharacterEllipsis"/>
+                  <TextBlock x:Name="shot" Grid.Column="3" Text="&#xE91B;" FontFamily="{StaticResource IconFont}" Foreground="{DynamicResource Text3}" VerticalAlignment="Center" Margin="12,0,0,0" ToolTip="有截圖"/>
+                </Grid>
+              </Button>
+              <DataTemplate.Triggers>
+                <DataTrigger Binding="{Binding Kind}" Value="ok"><Setter TargetName="kind" Property="Foreground" Value="{DynamicResource Good}"/></DataTrigger>
+                <DataTrigger Binding="{Binding Kind}" Value="fail"><Setter TargetName="kind" Property="Foreground" Value="{DynamicResource Crit}"/></DataTrigger>
+                <DataTrigger Binding="{Binding Kind}" Value="unknown"><Setter TargetName="kind" Property="Foreground" Value="{DynamicResource Warn}"/></DataTrigger>
+                <DataTrigger Binding="{Binding HasShot}" Value="False"><Setter TargetName="shot" Property="Visibility" Value="Hidden"/></DataTrigger>
+              </DataTemplate.Triggers>
+            </DataTemplate></ItemsControl.ItemTemplate></ItemsControl>
+          </ScrollViewer>
+        </Grid>
+      </Border>
+      </Grid>
 
-    // 圓角按鈕：Accent＝強調色主按鈕，其他是一般按鈕；Glyph 是圖示字型裡的字元
-    public class FButton : Drawn
-    {
-        public bool Accent;
-        string glyph = "";
-        public string Glyph { get { return glyph; } set { glyph = value ?? ""; Invalidate(); } }
-        public Image Mark;   // 圖示字型裡沒有的圖示（單色透明 PNG），有設就取代 Glyph，顏色跟著文字走
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            Color bg, fg, st;
-            if (Accent)
-            {
-                bg = !Enabled ? Theme.Disabled : down ? Theme.AccentPressed : hover ? Theme.AccentHover : Theme.Accent;
-                fg = Enabled ? Theme.AccentText : Theme.Text3; st = bg;
-            }
-            else
-            {
-                bg = !Enabled ? Theme.Control : down ? Theme.ControlPressed : hover ? Theme.ControlHover : Theme.Control;
-                fg = Enabled ? Theme.Text : Theme.Text3; st = Theme.ControlStroke;
-            }
-            using (GraphicsPath p = Theme.Round(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), 4))
-            using (SolidBrush b = new SolidBrush(bg))
-            using (Pen pen = new Pen(st)) { g.FillPath(b, p); g.DrawPath(pen, p); }
-            TextFormatFlags f = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine;
-            Size ts = TextRenderer.MeasureText(g, Text, Font, Size.Empty, f);
-            int m = (int)Math.Round(Theme.Icon.SizeInPoints * g.DpiY / 72);   // 跟圖示字型一樣大
-            Size gs = Mark != null ? new Size(m, m)
-                    : glyph.Length > 0 ? TextRenderer.MeasureText(g, glyph, Theme.Icon, Size.Empty, f) : Size.Empty;
-            int gap = (gs.Width > 0 && Text.Length > 0) ? 8 : 0;
-            int x = (Width - ts.Width - gs.Width - gap) / 2;
-            if (Mark != null)
-            {
-                // 把圖的顏色換成文字色、保留透明度，深色淺色模式和停用狀態都只要一張黑色 PNG
-                using (ImageAttributes ia = new ImageAttributes())
-                {
-                    ia.SetColorMatrix(new ColorMatrix(new float[][] {
-                        new float[] { 0, 0, 0, 0, 0 }, new float[] { 0, 0, 0, 0, 0 }, new float[] { 0, 0, 0, 0, 0 },
-                        new float[] { 0, 0, 0, 1, 0 }, new float[] { fg.R / 255f, fg.G / 255f, fg.B / 255f, 0, 1 } }));
-                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                    g.DrawImage(Mark, new Rectangle(x, (Height - m) / 2, m, m), 0, 0, Mark.Width, Mark.Height, GraphicsUnit.Pixel, ia);
-                }
-            }
-            else if (glyph.Length > 0) TextRenderer.DrawText(g, glyph, Theme.Icon, new Point(x, (Height - gs.Height) / 2 + 1), fg, f);
-            TextRenderer.DrawText(g, Text, Font, new Point(x + gs.Width + gap, (Height - ts.Height) / 2), fg, f);
-        }
-    }
+      <!-- 設定：一頁到底 -->
+      <ScrollViewer x:Name="Settings" Grid.Row="1" Visibility="Collapsed" Margin="0,6,-12,0" Padding="0,0,12,0" VerticalScrollBarVisibility="Auto" Focusable="False">
+        <StackPanel>
+          <TextBlock Style="{StaticResource Head}" Text="自動化"/>
+          <Border Style="{StaticResource Group}"><StackPanel>
+            <DockPanel Style="{StaticResource Item}">
+              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,0,0"><Button x:Name="TeleSetup" Style="{StaticResource Pill}" Height="30" Padding="14,0" Content="設定" /><CheckBox x:Name="TeleSw" Style="{StaticResource Switch}" Margin="12,0,0,0" AutomationProperties.Name="Telegram 指令"/></StackPanel>
+              <StackPanel VerticalAlignment="Center"><TextBlock Text="Telegram 指令"/><TextBlock x:Name="TeleSub" Style="{StaticResource Dim}" TextWrapping="Wrap" Margin="0,2,0,0"/></StackPanel>
+            </DockPanel>
+            <Border Style="{StaticResource Cut}"/>
+            <DockPanel Style="{StaticResource Item}">
+              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,0,0"><Button x:Name="ShiftHelp" Style="{StaticResource Pill}" Height="30" Padding="14,0" Content="怎麼填" /><Button x:Name="ShiftEdit" Style="{StaticResource Pill}" Height="30" Padding="14,0" Content="編輯班表" Margin="6,0,0,0"/><CheckBox x:Name="BookSw" Style="{StaticResource Switch}" Margin="12,0,0,0" AutomationProperties.Name="依班表自動打卡"/></StackPanel>
+              <StackPanel VerticalAlignment="Center"><TextBlock Text="依班表自動打卡"/><TextBlock x:Name="BookSub" Style="{StaticResource Dim}" TextWrapping="Wrap" Margin="0,2,0,0"/></StackPanel>
+            </DockPanel>
+            <Border Style="{StaticResource Cut}"/>
+            <DockPanel Style="{StaticResource Item}">
+              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,0,0"><CheckBox x:Name="AutoSw" Style="{StaticResource Switch}" Margin="12,0,0,0" AutomationProperties.Name="自動更新"/></StackPanel>
+              <StackPanel VerticalAlignment="Center"><TextBlock Text="自動更新"/><TextBlock x:Name="AutoSub" Style="{StaticResource Dim}" TextWrapping="Wrap" Margin="0,2,0,0"/></StackPanel>
+            </DockPanel>
+          </StackPanel></Border>
+          <TextBlock Style="{StaticResource Head}" Text="電源"/>
+          <Border Style="{StaticResource Group}"><StackPanel>
+            <DockPanel Style="{StaticResource Item}">
+              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,0,0"><ComboBox x:Name="SleepAt" Width="84" AutomationProperties.Name="幾點睡"/><TextBlock Text="到" Style="{StaticResource Dim}" VerticalAlignment="Center" Margin="8,0"/><ComboBox x:Name="WakeAt" Width="84" AutomationProperties.Name="幾點醒"/><CheckBox x:Name="SleepSw" Style="{StaticResource Switch}" Margin="12,0,0,0" AutomationProperties.Name="夜間睡眠"/></StackPanel>
+              <StackPanel VerticalAlignment="Center"><TextBlock Text="夜間睡眠"/><TextBlock x:Name="SleepSub" Style="{StaticResource Dim}" TextWrapping="Wrap" Margin="0,2,0,0"/></StackPanel>
+            </DockPanel>
+            <Border Style="{StaticResource Cut}"/>
+            <DockPanel Style="{StaticResource Item}">
+              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,0,0"><Button x:Name="PowerOpen" Style="{StaticResource Pill}" Height="30" Padding="14,0" Content="開啟" /></StackPanel>
+              <StackPanel VerticalAlignment="Center"><TextBlock Text="Windows 電源設定"/><TextBlock x:Name="PowerSub" Style="{StaticResource Dim}" TextWrapping="Wrap" Margin="0,2,0,0"/></StackPanel>
+            </DockPanel>
+          </StackPanel></Border>
+          <TextBlock Style="{StaticResource Head}" Text="版本"/>
+          <Border Style="{StaticResource Group}"><StackPanel>
+            <DockPanel Style="{StaticResource Item}">
+              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,0,0"><Button x:Name="Rollback" Style="{StaticResource Pill}" Height="30" Padding="14,0" Content="還原上一版" /><Button x:Name="Check" Style="{StaticResource Pill}" Height="30" Padding="14,0" Content="檢查更新" Margin="6,0,0,0"/></StackPanel>
+              <StackPanel VerticalAlignment="Center"><TextBlock Text="目前版本"/><TextBlock x:Name="VerSub" Style="{StaticResource Dim}" TextWrapping="Wrap" Margin="0,2,0,0"/></StackPanel>
+            </DockPanel>
+          </StackPanel></Border>
+          <Border x:Name="NewBox" Style="{StaticResource Group}" Margin="0,8,0,0" Visibility="Collapsed"><DockPanel Style="{StaticResource Item}">
+            <Button x:Name="Apply" DockPanel.Dock="Right" Style="{StaticResource Primary}" Height="30" Margin="16,0,0,0" VerticalAlignment="Top" Content="立即更新"/>
+            <StackPanel><TextBlock x:Name="NewHead"/><TextBlock x:Name="NewText" Style="{StaticResource Dim}" TextWrapping="Wrap" Margin="0,4,0,0" LineHeight="20"/></StackPanel>
+          </DockPanel></Border>
+          <Button x:Name="AdvBtn" Style="{StaticResource Row}" HorizontalAlignment="Left" Margin="6,12,0,4">
+            <StackPanel Orientation="Horizontal"><TextBlock Text="進階" Foreground="{DynamicResource Text2}" FontSize="12.5"/><TextBlock x:Name="AdvArrow" Text="&#xE70D;" FontFamily="{StaticResource IconFont}" FontSize="9" Foreground="{DynamicResource Text2}" VerticalAlignment="Center" Margin="7,0,0,0"/></StackPanel>
+          </Button>
+          <StackPanel x:Name="Adv" Visibility="Collapsed">
+          <Border Style="{StaticResource Group}"><StackPanel>
+            <DockPanel Style="{StaticResource Item}">
+              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,0,0"><ComboBox x:Name="PSsid" Width="150" AutomationProperties.Name="WiFi 名稱"/></StackPanel>
+              <StackPanel VerticalAlignment="Center"><TextBlock Text="WiFi 名稱"/></StackPanel>
+            </DockPanel>
+            <Border Style="{StaticResource Cut}"/>
+            <DockPanel Style="{StaticResource Item}">
+              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,0,0"><TextBox x:Name="PPoll" Style="{StaticResource Field}" AutomationProperties.Name="保底檢查間隔"/></StackPanel>
+              <StackPanel VerticalAlignment="Center"><TextBlock Text="保底檢查間隔（秒）"/><TextBlock Style="{StaticResource Dim}" TextWrapping="Wrap" Margin="0,2,0,0" Text="預設 180"/></StackPanel>
+            </DockPanel>
+            <Border Style="{StaticResource Cut}"/>
+            <DockPanel Style="{StaticResource Item}">
+              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,0,0"><TextBox x:Name="PEvent" Style="{StaticResource Field}" AutomationProperties.Name="事件掃描間隔"/></StackPanel>
+              <StackPanel VerticalAlignment="Center"><TextBlock Text="事件掃描間隔（秒）"/><TextBlock Style="{StaticResource Dim}" TextWrapping="Wrap" Margin="0,2,0,0" Text="預設 3"/></StackPanel>
+            </DockPanel>
+            <Border Style="{StaticResource Cut}"/>
+            <DockPanel Style="{StaticResource Item}">
+              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,0,0"><TextBox x:Name="PDebounce" Style="{StaticResource Field}" AutomationProperties.Name="重複觸發冷卻"/></StackPanel>
+              <StackPanel VerticalAlignment="Center"><TextBlock Text="重複觸發冷卻（秒）"/><TextBlock Style="{StaticResource Dim}" TextWrapping="Wrap" Margin="0,2,0,0" Text="預設 15"/></StackPanel>
+            </DockPanel>
+            <Border Style="{StaticResource Cut}"/>
+            <DockPanel Style="{StaticResource Item}">
+              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="16,0,0,0"><TextBox x:Name="PMaxLog" Style="{StaticResource Field}" AutomationProperties.Name="日誌大小上限"/></StackPanel>
+              <StackPanel VerticalAlignment="Center"><TextBlock Text="日誌大小上限（KB）"/><TextBlock Style="{StaticResource Dim}" TextWrapping="Wrap" Margin="0,2,0,0" Text="預設 500"/></StackPanel>
+            </DockPanel>
+            <Border Style="{StaticResource Cut}"/>
+            <DockPanel Style="{StaticResource Item}"><Button x:Name="SaveBtn" DockPanel.Dock="Right" Style="{StaticResource Primary}" Height="30" Content="儲存"/><TextBlock x:Name="SaveMsg" Style="{StaticResource Dim}" VerticalAlignment="Center"/></DockPanel>
+          </StackPanel></Border>
+          <TextBlock Style="{StaticResource Head}" Text="監控日誌"/>
+          <Border Style="{StaticResource Group}"><TextBox x:Name="MonLog" Style="{StaticResource Log}" AutomationProperties.Name="監控日誌"/></Border>
+          <TextBlock Style="{StaticResource Head}" Text="更新紀錄"/>
+          <Border Style="{StaticResource Group}"><TextBox x:Name="UpdLog" Style="{StaticResource Log}" MaxHeight="140" AutomationProperties.Name="更新紀錄"/></Border>
+          </StackPanel>
+          <Border Height="8"/>
+        </StackPanel>
+      </ScrollViewer>
+    </Grid>
 
-    // 滑動開關。點了不會自己切換：由外面做完實際動作後依結果設 Checked，畫面才不會跟真實狀態對不上
-    public class Toggle : Drawn
-    {
-        bool on;
-        public string OnText = "開啟", OffText = "關閉";
-        public bool Checked { get { return on; } set { on = value; Invalidate(); } }
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            float h = 20, w = 40;
-            RectangleF r = new RectangleF(0.5f, (Height - h) / 2f, w, h);
-            using (GraphicsPath p = Theme.Round(r, h / 2f))
-            {
-                if (on)
-                    using (SolidBrush b = new SolidBrush(!Enabled ? Theme.Disabled : hover ? Theme.AccentHover : Theme.Accent)) g.FillPath(b, p);
-                else
-                {
-                    using (SolidBrush b = new SolidBrush(hover ? Theme.ControlHover : Theme.Control)) g.FillPath(b, p);
-                    using (Pen pen = new Pen(Enabled ? Theme.Text2 : Theme.Text3)) g.DrawPath(pen, p);
-                }
-            }
-            float d = (hover && Enabled) ? 14 : 12;
-            float cx = on ? r.Right - 10 : r.X + 10, cy = r.Y + h / 2f;
-            using (SolidBrush b = new SolidBrush(on ? Theme.AccentText : (Enabled ? Theme.Text2 : Theme.Text3)))
-                g.FillEllipse(b, cx - d / 2f, cy - d / 2f, d, d);
-            string t = on ? OnText : OffText;
-            Size ts = TextRenderer.MeasureText(g, t, Font);
-            TextRenderer.DrawText(g, t, Font, new Point((int)w + 10, (Height - ts.Height) / 2), Enabled ? Theme.Text : Theme.Text3);
-        }
-    }
-
-    public class Logo : Control
-    {
-        public Logo()
-        {
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
-                     ControlStyles.SupportsTransparentBackColor, true);
-            BackColor = Color.Transparent;
-        }
-        protected override void OnPaint(PaintEventArgs e) { Theme.DrawLogo(e.Graphics, new RectangleF(0, 0, Width, Height), Theme.Accent, 2); }
-    }
-
-    // 左側選單項目：選中時底色加深、左邊一條強調色
-    public class NavItem : Drawn
-    {
-        public string Glyph = "";
-        bool sel;
-        public bool Selected { get { return sel; } set { sel = value; Invalidate(); } }
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            if (sel || hover)
-                using (GraphicsPath p = Theme.Round(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), 4))
-                using (SolidBrush b = new SolidBrush(sel ? Theme.NavSel : Theme.NavHover)) g.FillPath(b, p);
-            if (sel)
-                using (GraphicsPath p = Theme.Round(new RectangleF(1, (Height - 16) / 2f, 3, 16), 1.5f))
-                using (SolidBrush b = new SolidBrush(Theme.Accent)) g.FillPath(b, p);
-            Size gs = TextRenderer.MeasureText(g, Glyph, Theme.Icon);
-            TextRenderer.DrawText(g, Glyph, Theme.Icon, new Point(14, (Height - gs.Height) / 2 + 1), Theme.Text);
-            Size ts = TextRenderer.MeasureText(g, Text, Font);
-            TextRenderer.DrawText(g, Text, Font, new Point(46, (Height - ts.Height) / 2), Theme.Text);
-        }
-    }
-}
+    <!-- 確認與說明視窗：後面往底色淡掉，不變黑 -->
+    <Grid x:Name="Over" Visibility="Collapsed" KeyboardNavigation.TabNavigation="Cycle" KeyboardNavigation.ControlTabNavigation="Cycle">
+      <Rectangle x:Name="Veil" Fill="{DynamicResource Bg}" Opacity="0.55"/>
+      <Border CornerRadius="18" Background="{DynamicResource Glass}" BorderBrush="{DynamicResource Line}" BorderThickness="1" Padding="24,20,20,18" MaxWidth="500" MinWidth="320" Margin="24" HorizontalAlignment="Center" VerticalAlignment="Center">
+        <Border.Effect><DropShadowEffect BlurRadius="24" ShadowDepth="3" Opacity="0.2" Direction="270"/></Border.Effect>
+        <DockPanel>
+          <TextBlock x:Name="DlgTitle" DockPanel.Dock="Top" FontSize="17"/>
+          <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,18,0,0">
+            <Button x:Name="DlgCancel" Style="{StaticResource Pill}" IsCancel="True"/>
+            <Button x:Name="DlgOk" Style="{StaticResource Primary}" Margin="8,0,0,0"/>
+          </StackPanel>
+          <ScrollViewer MaxHeight="300" Margin="0,10,0,0" VerticalScrollBarVisibility="Auto" Focusable="False">
+            <TextBox x:Name="DlgText" IsReadOnly="True" BorderThickness="0" Background="Transparent" Foreground="{DynamicResource Text2}" TextWrapping="Wrap" Padding="0" Margin="-2,0,8,0" IsTabStop="False"/>
+          </ScrollViewer>
+        </DockPanel>
+      </Border>
+    </Grid>
+  </Grid>
+</Window>
 '@
 
-# ── 色票：跟著系統深淺色；強調色取 Windows 個人化設定的強調色 ──
-function C([string]$Hex) { [System.Drawing.ColorTranslator]::FromHtml($Hex) }
-function Mix($A, $B, [double]$T) {
-    [System.Drawing.Color]::FromArgb([int]($A.R + ($B.R - $A.R) * $T), [int]($A.G + ($B.G - $A.G) * $T), [int]($A.B + ($B.B - $A.B) * $T))
-}
-$dark = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -ErrorAction SilentlyContinue).AppsUseLightTheme -ne 1
-$T = [Fluent.Theme]
-$T::Dark = $dark
-# AccentPalette 是 8 組 RGBA，由淺到深；深色模式用淺的（第 2 組）、淺色模式用深的（第 5 組），跟 Windows 設定一樣
-$palette = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Accent' -ErrorAction SilentlyContinue).AccentPalette
-$ai = if ($dark) { 1 } else { 4 }
-$accent = if ($palette -and $palette.Length -ge 32) { [System.Drawing.Color]::FromArgb($palette[$ai * 4], $palette[$ai * 4 + 1], $palette[$ai * 4 + 2]) }
-          elseif ($dark) { C '#60CDFF' } else { C '#005FB8' }
-if ($dark) {
-    $T::Window = C '#202020'; $T::Stack = C '#272727'; $T::Card = C '#2D2D2D'; $T::Stroke = C '#1C1C1C'
-    $T::Text = C '#FFFFFF'; $T::Text2 = C '#C5C5C5'; $T::Text3 = C '#8B8B8B'
-    $T::Control = C '#363636'; $T::ControlHover = C '#3B3B3B'; $T::ControlPressed = C '#303030'; $T::ControlStroke = C '#424242'
-    $T::Field = C '#383838'; $T::NavHover = C '#2A2A2A'; $T::NavSel = C '#2D2D2D'; $T::Disabled = C '#434343'
-    $T::AccentText = C '#000000'
-    $C_GOOD = C '#6CCB5F'; $C_WARN = C '#FCE100'; $C_CRIT = C '#FF99A4'
-    $T::AccentHover = Mix $accent $T::Window 0.1; $T::AccentPressed = Mix $accent $T::Window 0.2
-} else {
-    $T::Window = C '#F3F3F3'; $T::Stack = C '#F9F9F9'; $T::Card = C '#FFFFFF'; $T::Stroke = C '#E5E5E5'
-    $T::Text = C '#1B1B1B'; $T::Text2 = C '#5D5D5D'; $T::Text3 = C '#8A8A8A'
-    $T::Control = C '#FBFBFB'; $T::ControlHover = C '#F6F6F6'; $T::ControlPressed = C '#F0F0F0'; $T::ControlStroke = C '#E0E0E0'
-    $T::Field = C '#FFFFFF'; $T::NavHover = C '#EDEDED'; $T::NavSel = C '#EAEAEA'; $T::Disabled = C '#C5C5C5'
-    $T::AccentText = C '#FFFFFF'
-    $C_GOOD = C '#0F7B0F'; $C_WARN = C '#9D5D00'; $C_CRIT = C '#C42B1C'
-    $T::AccentHover = Mix $accent $T::Window 0.1; $T::AccentPressed = Mix $accent $T::Window 0.2
-}
-$T::Accent = $accent
-$C_INK = $T::Text; $C_INK2 = $T::Text2; $C_MUTE = $T::Text3; $C_ACC = $accent; $C_CARD = $T::Card
+$win = [Windows.Markup.XamlReader]::Parse($Xaml)
+$ui = @{}
+foreach ($m in [regex]::Matches($Xaml, 'x:Name="([A-Z]\w+)"')) { $n = $m.Groups[1].Value; $ui[$n] = $win.FindName($n) }
+$ico = Join-Path $script:Dir 'app.ico'
+if (Test-Path $ico) { $win.Icon = [Windows.Media.Imaging.BitmapFrame]::Create([IO.MemoryStream]::new([IO.File]::ReadAllBytes($ico))) }
 
-$fontNames = (New-Object System.Drawing.Text.InstalledFontCollection).Families.Name
-$iconFont = if ($fontNames -contains 'Segoe Fluent Icons') { 'Segoe Fluent Icons' } else { 'Segoe MDL2 Assets' }
-# 文字用微軟正黑體 UI：Segoe UI、Consolas 都沒有中文字，中文會被 Windows 臨時換成別的字型，
-# 筆畫細、邊緣鋸齒，看起來像解析度很低，紀錄框的最後一行也會因為行高算錯被切一半。正黑體 UI 的英數字是照 Segoe 設計的，混排不突兀
-$ui = if ($fontNames -contains 'Microsoft JhengHei UI') { 'Microsoft JhengHei UI' } else { 'Segoe UI' }
-$Bold = [System.Drawing.FontStyle]::Bold   # 正黑體 UI 沒有 Semibold，標題用粗體
-$F_Title = New-Object System.Drawing.Font($ui, 20, $Bold)
-$F_H     = New-Object System.Drawing.Font($ui, 10, $Bold)
-$F_Body  = New-Object System.Drawing.Font($ui, 10)
-$F_Cap   = New-Object System.Drawing.Font($ui, 9)
-$F_Val   = New-Object System.Drawing.Font($ui, 11, $Bold)
-$F_Mono  = New-Object System.Drawing.Font($ui, 9.5)   # 紀錄框：內容大多是中文，等寬字型反而沒中文字
-$F_Icon  = New-Object System.Drawing.Font($iconFont, 12)
-$F_IconL = New-Object System.Drawing.Font($iconFont, 16)
-$T::Body = $F_Body; $T::Icon = $F_Icon
-
-# 圖示字型裡的字元（Segoe Fluent Icons / MDL2 共用編碼）
-function G([int]$Code) { [string][char]$Code }
-$Icon = @{   # 不叫 $I：PowerShell 變數不分大小寫，會被迴圈的 $i 蓋掉
-    Home = G 0xE80F; History = G 0xE81C; Setting = G 0xE713; Info = G 0xE946; Wifi = G 0xE701; Globe = G 0xE774
-    Pulse = G 0xE9D9; Clock = G 0xE823; Play = G 0xE768; Stop = G 0xE71A; Bolt = G 0xE945; Search = G 0xE721
-    Refresh = G 0xE72C; Photo = G 0xE91B; Send = G 0xE724; Calendar = G 0xE787; Moon = G 0xE708; Sync = G 0xE895
-    Undo = G 0xE7A7; Download = G 0xE896; Edit = G 0xE70F; Save = G 0xE74E; Clear = G 0xE894; List = G 0xEA37
-    Qr = G 0xED14; Key = G 0xE8D7
+$Palette = @{
+    Dark  = @{ Bg = '#1D2025'; Sheet = '#C8262A30'; Glass = '#F02A2F36'; Line = '#16FFFFFF'; Hover = '#0DFFFFFF'; Text = '#DDE1E7'; Text2 = '#A0A8B4'; Text3 = '#79828F'
+               Accent = '#86B7D5'; OnAccent = '#14222C'; Good = '#83C2A0'; Warn = '#DDB473'; Crit = '#E5938A'; Glow = '#1486B7D5' }
+    Light = @{ Bg = '#EDF0F3'; Sheet = '#D9FFFFFF'; Glass = '#F2FAFBFC'; Line = '#14000000'; Hover = '#0A000000'; Text = '#262B32'; Text2 = '#58616E'; Text3 = '#747D8A'
+               Accent = '#2F7096'; OnAccent = '#FFFFFF'; Good = '#2C7651'; Warn = '#8A5F12'; Crit = '#B1443A'; Glow = '#182F7096' }
+}
+function Test-Dark { (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -ErrorAction SilentlyContinue).AppsUseLightTheme -ne 1 }
+function Set-TitleBar { $h = (New-Object Windows.Interop.WindowInteropHelper $win).Handle; $v = [int]$script:Dark; [void][Win32.Native]::DwmSetWindowAttribute($h, 20, [ref]$v, 4) }
+function Set-Theme([bool]$Dark) {
+    $script:Dark = $Dark
+    $p = if ($Dark) { $Palette.Dark } else { $Palette.Light }
+    foreach ($k in $p.Keys) {
+        $c = [Windows.Media.ColorConverter]::ConvertFromString($p[$k])
+        $b = if ($k -eq 'Glow') {   # 顏色只留在左上角名稱附近
+            $g = New-Object Windows.Media.RadialGradientBrush $c, ([Windows.Media.Color]::FromArgb(0, $c.R, $c.G, $c.B))
+            $g.Center = $g.GradientOrigin = '0.1,0'; $g.RadiusX = 0.6; $g.RadiusY = 1; $g
+        } else { New-Object Windows.Media.SolidColorBrush $c }
+        $win.Resources[$k] = $b.PSObject.BaseObject   # PowerShell 會多包一層 PSObject，WPF 不認得
+    }
+    Set-TitleBar
 }
 
 # ══════════════════════════════════════════════════════════════
-# 參數讀寫
+# 背景工作：查狀態、開關監控都在另一條執行緒，畫面才不會卡
 # ══════════════════════════════════════════════════════════════
 
-function Read-Param([string]$File, [string]$VarName) {
-    foreach ($line in (Get-Content $File -ErrorAction SilentlyContinue)) {
-        $p = '^\s*\$' + [regex]::Escape($VarName) + '\s*=\s*(.+)$'
-        if ($line -match $p) {
-            $v = $Matches[1] -replace '\s*#.*$', ''
-            return $v.Trim().Trim('"').Trim("'").Trim()
-        }
-    }
-    return ""
-}
-
-function Write-Param([string]$File, [string]$VarName, [string]$Value) {
-    $content = [System.IO.File]::ReadAllText($File, [System.Text.Encoding]::UTF8)
-    $repl    = if ($Value -match '^\d+$') { "`$$VarName = $Value" }
-               else                        { "`$$VarName = `"$Value`"" }
-    $pattern    = '(?m)^\s*\$' + [regex]::Escape($VarName) + '\s*=\s*[^\r\n]+'
-    $newContent = [regex]::Replace($content, $pattern, $repl)
-    [System.IO.File]::WriteAllText($File, $newContent, [System.Text.Encoding]::UTF8)
-}
-
-# 個人設定優先，沒設過就用 wifi-monitor.ps1 裡的預設值
-function Read-Setting([string]$Name) {
-    $v = Read-Param $script:SettingsFile $Name
-    if ($v -eq '') { $v = Read-Param $script:MonitorScript $Name }
-    $v
-}
-# 只寫進 settings.ps1：有這一行就改，沒有就加在最後
-function Write-Setting([string]$Name, [string]$Value) {
-    if (-not (Test-Path $script:SettingsFile)) {
-        [IO.File]::WriteAllText($script:SettingsFile,
-            "# 個人設定（控制面板寫入）。只存在這台電腦，不進 GitHub，自動更新也不會蓋掉。`r`n", (New-Object Text.UTF8Encoding $true))
-    }
-    if ((Get-Content $script:SettingsFile -Encoding UTF8) -match ('^\s*\$' + [regex]::Escape($Name) + '\s*=')) {
-        Write-Param $script:SettingsFile $Name $Value
-    } else {
-        $line = if ($Value -match '^\d+$') { "`$$Name = $Value" } else { "`$$Name = `"$Value`"" }
-        [IO.File]::AppendAllText($script:SettingsFile, "$line`r`n", (New-Object Text.UTF8Encoding $false))
-    }
-}
-
-$script:SSID   = Read-Setting "SSID"
-$script:Repo   = Read-Param $script:UpdateScript "Repo"     # 跟 update.ps1 用同一個來源，不另外寫死
-$script:Branch = Read-Param $script:UpdateScript "Branch"
-
-# ══════════════════════════════════════════════════════════════
-# 狀態偵測（不靠 CommandLine，提權程序也偵測得到）
-# ══════════════════════════════════════════════════════════════
-
-function Test-MonitorRunning {
-    # 監控腳本啟動時會持有此 mutex；開得到就代表在跑（無論權限）
-    try {
-        $m = [System.Threading.Mutex]::OpenExisting("Global\WifiMonitor_guest_tung")
-        $m.Dispose(); return $true
-    } catch { return $false }
-}
-
-function Get-WifiConnected {
-    # ponytail: Get-NetConnectionProfile 不需定位權限；netsh 需要
-    # 同一個 SSID 連過幾次後，Windows 會把網路設定檔改名成「guest_tung 4」這種帶編號的，後面有「空格＋數字」也算
-    if ((Get-NetConnectionProfile -ErrorAction SilentlyContinue).Name -match "^$([regex]::Escape($script:SSID))( \d+)?$") { return $true }
-    # 查不到時再問 netsh：NlaSvc 服務停掉時上面永遠是空的（2026-12-19）；沒定位權限的電腦 netsh 拿不到 SSID，就照舊顯示沒連
-    return [regex]::Match(((netsh wlan show interfaces) -join "`n"), "(?m)^\s*SSID\s*:\s*(.+?)\s*$").Groups[1].Value -eq $script:SSID
-}
-
-function Get-TaskRow([string]$Name) {
-    # 用 COM 查：Get-ScheduledTask + Get-ScheduledTaskInfo 一張要 1.5 秒，而且跑在畫面執行緒上會卡住視窗
-    try { $t = $script:TaskSvc.GetFolder("\").GetTask($Name) } catch { return $null }
-    $next = $t.NextRunTime
-    if ($next.Year -lt 2000) { $next = $null }   # 沒有下次執行時 COM 回 1899-12-30
-    return [pscustomobject]@{ Enabled = $t.Enabled; Next = $next }
-}
-
-function Test-ProcRunning([string]$Pattern) {
-    [bool](Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -match $Pattern })
-}
-
-# ══════════════════════════════════════════════════════════════
-# 啟動 / 停止（優先走排程工作，權限由工作排程器處理）
-# ══════════════════════════════════════════════════════════════
-
-function Start-MonitorNow {
-    try { Start-ScheduledTask -TaskName $MonitorTask -ErrorAction Stop }
-    catch {
-        Start-Process powershell.exe -WindowStyle Hidden `
-            -ArgumentList "-ExecutionPolicy Bypass -NonInteractive -File `"$script:MonitorScript`""
-    }
-}
-
-function Stop-MonitorNow {
-    try { Stop-ScheduledTask -TaskName $MonitorTask -ErrorAction SilentlyContinue } catch {}
-    # 非排程啟動、與本面板同權限的實例
-    Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -match 'wifi-monitor\.ps1' } |
-        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-}
-
-# 面板平常用一般權限開（開管理員的話，它開出來的打卡 Chrome 也是管理員，早上自動打卡關不掉）。
-# 少數要管理員的動作才用這個：跳 UAC 跑一小段指令並等它結束；使用者按「否」回傳 $false
-function Invoke-Elevated([string]$Command) {
-    $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Command))   # 用 EncodedCommand 免得引號被吃掉
-    try {
-        Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -ErrorAction Stop `
-            -ArgumentList "-NoProfile -ExecutionPolicy Bypass -NonInteractive -EncodedCommand $enc"
-        return $true
-    } catch { return $false }
-}
-
-# 跑一支腳本並等它結束，等的時候視窗照樣能動（不然會顯示「沒有回應」）
-function Invoke-ScriptUI([string]$File, [string[]]$Arguments, [int]$MaxSec = 300) {
-    $argLine = "-NoProfile -ExecutionPolicy Bypass -NonInteractive -File `"$File`" $($Arguments -join ' ')"
-    $p = Start-Process powershell.exe -WindowStyle Hidden -ArgumentList $argLine -PassThru
-    $t0 = Get-Date
-    while (-not $p.HasExited -and ((Get-Date) - $t0).TotalSeconds -lt $MaxSec) {
-        [System.Windows.Forms.Application]::DoEvents()
-        Start-Sleep -Milliseconds 150
-    }
-    return $p.HasExited
-}
-
-# 背景工作版本：給要回傳資料的（連網檢查、查 GitHub）
-function Wait-JobUI($Job, [int]$MaxSec = 20) {
-    $t0 = Get-Date
-    while ($Job.State -eq 'Running' -and ((Get-Date) - $t0).TotalSeconds -lt $MaxSec) {
-        [System.Windows.Forms.Application]::DoEvents()
-        Start-Sleep -Milliseconds 150
-    }
-    $out = if ($Job.State -eq 'Completed') { Receive-Job $Job } else { $null }
-    Remove-Job $Job -Force -ErrorAction SilentlyContinue
-    return $out
-}
-
-# ══════════════════════════════════════════════════════════════
-# 打卡記錄：從 data\punch-logs\<年月>.log 拆出每一次打卡
-# ══════════════════════════════════════════════════════════════
-
-# 每次打卡是 auto-checkin-v2.ps1 的一段 transcript，開頭是「Start time: yyyyMMddHHmmss」，
-# 結果看最後一行「RESULT: OK/FAIL/DRYRUN」；截圖檔名是截圖當下的時間，落在這段開始後 12 分鐘內就算這次的
-function Get-PunchRuns([int]$Days = 60) {
-    if (-not (Test-Path $script:PunchLogDir)) { return @() }
-    $since = (Get-Date).AddDays(-$Days)
-    $pngs  = @(Get-ChildItem "$script:PunchLogDir\*.png" -ErrorAction SilentlyContinue | ForEach-Object {
-        $t = [datetime]::MinValue
-        if ([datetime]::TryParseExact($_.BaseName, 'yyyyMMdd-HHmmss', $null, 'None', [ref]$t)) {
-            [pscustomobject]@{ Time = $t; Path = $_.FullName }
-        }
-    })
-    $runs = foreach ($f in (Get-ChildItem "$script:PunchLogDir\*.log" -ErrorAction SilentlyContinue |
-                            Where-Object { $_.LastWriteTime -ge $since })) {
-        $text  = [IO.File]::ReadAllText($f.FullName, [Text.Encoding]::UTF8)
-        $parts = [regex]::Split($text, '(?m)^Start time: (\d{14})\s*$')
-        for ($i = 1; $i + 1 -lt $parts.Count; $i += 2) {
-            $start = [datetime]::ParseExact($parts[$i], 'yyyyMMddHHmmss', $null)
-            if ($start -lt $since) { continue }
-            $body  = $parts[$i + 1]
-            if ($body -notmatch '自動打卡系統') { continue }   # 不是打卡腳本留下的 transcript
-            $lines = @($body -split "`r?`n" | Where-Object { $_.Trim() -and $_ -notmatch '^\*{5,}|^(Username|RunAs User|Configuration Name|Machine|Host Application|Process ID|PSVersion|PSEdition|PSCompatibleVersions|BuildVersion|CLRVersion|WSManStackVersion|PSRemotingProtocolVersion|SerializationVersion|End time|Windows PowerShell transcript)' })
-            $res   = @($lines | Where-Object { $_ -match 'RESULT: ' }) | Select-Object -Last 1
-            $kind = 'unknown'; $info = '沒有跑完（中途被關掉或電腦睡著）'
-            if ($res -match 'RESULT: OK (.+)$')     { $kind = 'ok';   $info = "系統記錄 $($matches[1].Trim())" }
-            elseif ($res -match 'RESULT: DRYRUN')   { $kind = 'test'; $info = '測試模式，沒有送出打卡' }
-            elseif ($res -match 'RESULT: FAIL (.+)$') {
-                $kind = 'fail'
-                $why  = $matches[1].Trim()
-                $info = switch -Regex ($why) {
-                    'login-expired' { '打卡網頁登入過期，要重新登入'; break }
-                    'no-wifi'       { '連不上 guest_tung'; break }
-                    'no-chrome'     { '找不到 Chrome'; break }
-                    'no-result'     { '沒拿到網頁回應'; break }
-                    default {
-                        $step = @($lines | Where-Object { $_ -match '✗ 步驟' }) | Select-Object -Last 1
-                        if ($step) { $step.Trim() } else { $why }
-                    }
-                }
-            }
-            $png = $pngs | Where-Object { $_.Time -ge $start -and $_.Time -le $start.AddMinutes(12) } |
-                   Sort-Object Time | Select-Object -Last 1
-            [pscustomobject]@{ Start = $start; Kind = $kind; Info = $info; Shot = $png.Path; Detail = ($lines -join "`r`n") }
-        }
-    }
-    @($runs | Sort-Object Start -Descending)
-}
-
-$KindText  = @{ ok = '成功'; fail = '失敗'; test = '測試'; unknown = '未完成' }
-$KindColor = @{ ok = $C_GOOD; fail = $C_CRIT; test = $C_ACC; unknown = $C_WARN }
-
-# ══════════════════════════════════════════════════════════════
-# UI 輔助
-# ══════════════════════════════════════════════════════════════
-
-function Set-Box($Ctl, [int]$X, [int]$Y, [int]$W, [int]$H) {
-    $Ctl.Location = New-Object System.Drawing.Point($X, $Y)
-    $Ctl.Size     = New-Object System.Drawing.Size($W, $H)
-}
-
-function New-Card([System.Windows.Forms.Control]$Parent, [int]$X, [int]$Y, [int]$W, [int]$H) {
-    $p = New-Object Fluent.Card
-    Set-Box $p $X $Y $W $H
-    $Parent.Controls.Add($p)
-    return $p
-}
-
-function New-Lbl([System.Windows.Forms.Control]$Parent, [string]$Text, [int]$X, [int]$Y, [int]$W, [int]$H,
-                 [System.Drawing.Font]$Font, [System.Drawing.Color]$Color) {
-    $l = New-Object System.Windows.Forms.Label
-    $l.Text      = $Text
-    Set-Box $l $X $Y $W $H
-    $l.Font      = $Font
-    $l.ForeColor = $Color
-    $l.BackColor = [System.Drawing.Color]::Transparent
-    $Parent.Controls.Add($l)
-    return $l
-}
-
-function New-Btn([System.Windows.Forms.Control]$Parent, [string]$Text, [int]$X, [int]$Y, [int]$W, [int]$H,
-                 [string]$Glyph = '', [switch]$Accent) {
-    $b = New-Object Fluent.FButton
-    $b.Text   = $Text
-    $b.Glyph  = $Glyph
-    $b.Accent = [bool]$Accent
-    Set-Box $b $X $Y $W $H
-    $Parent.Controls.Add($b)
-    return $b
-}
-
-# 卡片左上角的圖示＋標題（Fluent 設定卡片的樣子）
-function Add-CardHead($Card, [string]$Glyph, [string]$Title) {
-    if ($Glyph) {
-        $null = New-Lbl $Card $Glyph 18 14 24 24 $F_IconL $C_INK
-        $null = New-Lbl $Card $Title 52 14 400 22 $F_H $C_INK
-    } else {
-        $null = New-Lbl $Card $Title 18 14 400 22 $F_H $C_INK
-    }
-}
-
-function New-Tile([System.Windows.Forms.Control]$Parent, [string]$Caption, [string]$Glyph, [int]$X) {
-    $card = New-Card $Parent $X 72 162 84
-    $null = New-Lbl $card $Glyph 14 14 22 22 $F_Icon $C_ACC
-    $null = New-Lbl $card $Caption 40 15 116 18 $F_Cap $C_INK2
-    return (New-Lbl $card "○ 檢查中..." 14 44 144 26 $F_Val $C_MUTE)
-}
-
-function Set-Tile([System.Windows.Forms.Label]$Lbl, [string]$Text, [System.Drawing.Color]$Color) {
-    $Lbl.Text = $Text; $Lbl.ForeColor = $Color
-}
-
-function New-Rtb([System.Windows.Forms.Control]$Parent, [int]$X, [int]$Y, [int]$W, [int]$H) {
-    $r = New-Object System.Windows.Forms.RichTextBox
-    Set-Box $r $X $Y $W $H
-    $r.ReadOnly    = $true
-    $r.BackColor   = $C_CARD
-    $r.ForeColor   = $C_INK2
-    $r.Font        = $F_Mono
-    $r.BorderStyle = "None"
-    $r.ScrollBars  = "Vertical"
-    $Parent.Controls.Add($r)
-    [Fluent.Theme]::DarkScroll($r)
-    return $r
-}
-
-# 輸入框：圓角底框裡放一個無邊框 TextBox
-function New-Field([System.Windows.Forms.Control]$Parent, [int]$X, [int]$Y, [int]$W, [string]$Value) {
-    $box = New-Card $Parent $X $Y $W 32
-    $box.Radius = 4; $box.Fill = [Fluent.Theme]::Field
-    $t = New-Object System.Windows.Forms.TextBox
-    Set-Box $t 10 7 ($W - 20) 20
-    $t.BorderStyle = "None"
-    $t.BackColor   = [Fluent.Theme]::Field
-    $t.ForeColor   = $C_INK
-    $t.Font        = $F_Body
-    $t.Text        = $Value
-    $box.Controls.Add($t)
-    return $t
-}
-
-# 下拉選單（只能選、不能打字）：$Items 是顯示文字，$Values 是實際存的值
-function New-Combo([System.Windows.Forms.Control]$Parent, [int]$X, [int]$Y, [int]$W, [string[]]$Items, [object[]]$Values, $Current) {
-    $c = New-Object System.Windows.Forms.ComboBox
-    $c.DropDownStyle = "DropDownList"
-    # 不用 Flat：Flat 會畫系統的白框白箭頭；標準樣式配上 DarkCombo 的深色主題，整個選單（含箭頭、展開清單）才會是深色
-    if ($dark) { $c.BackColor = [Fluent.Theme]::Field; $c.ForeColor = $C_INK }
-    $c.Font          = $F_Body
-    $c.MaxDropDownItems = 12
-    Set-Box $c $X $Y $W 30
-    $Parent.Controls.Add($c)
-    [Fluent.Theme]::DarkCombo($c)
-    Set-ComboItems $c $Items $Values $Current
-    return $c
-}
-function Set-ComboItems($C, [string[]]$Items, [object[]]$Values, $Current) {
-    $C.Items.Clear()
-    $C.Items.AddRange($Items)
-    $C.Tag = $Values
-    $idx = [Array]::IndexOf($Values, $Current)
-    $C.SelectedIndex = if ($idx -ge 0) { $idx } else { 0 }
-}
-function Get-ComboValue($C) { if ($C.SelectedIndex -ge 0) { $C.Tag[$C.SelectedIndex] } }
-
-# 功能開關卡：左邊圖示、標題、一行說明，右邊滑動開關
-function New-ToggleCard([System.Windows.Forms.Control]$Parent, [int]$Y, [string]$Glyph, [string]$Title) {
-    $card = New-Card $Parent 24 $Y 690 64
-    $null = New-Lbl $card $Glyph 18 20 24 24 $F_IconL $C_INK
-    $null = New-Lbl $card $Title 52 11 340 22 $F_H $C_INK   # 別太寬：透明背景的 Label 會蓋住右邊的按鈕（班表的「?」被蓋過）
-    $lbl  = New-Lbl $card "" 52 33 480 28 $F_Cap $C_INK2
-    $sw   = New-Object Fluent.Toggle
-    Set-Box $sw 574 16 100 32
-    $card.Controls.Add($sw)
-    return @{ Card = $card; Lbl = $lbl; Sw = $sw }
-}
-function Set-Toggle($T, [bool]$On, [string]$Desc) {
-    $T.Sw.Checked = $On
-    $T.Lbl.Text   = $Desc
-}
-
-# ══════════════════════════════════════════════════════════════
-# 主視窗：左側選單 + 右邊四頁
-# ══════════════════════════════════════════════════════════════
-
-$NavW = 200
-$form = New-Object System.Windows.Forms.Form
-$form.Text            = "WiFi 控制台"
-$form.ClientSize      = New-Object System.Drawing.Size(($NavW + 740), 700)
-$form.FormBorderStyle = "FixedSingle"
-$form.MaximizeBox     = $false
-$form.StartPosition   = "CenterScreen"
-$form.BackColor       = [Fluent.Theme]::Window
-$form.ForeColor       = $C_INK
-$form.Font            = $F_Body
-
-$logo = New-Object Fluent.Logo
-Set-Box $logo 18 16 28 28
-$form.Controls.Add($logo)
-$null   = New-Lbl $form "WiFi 控制台" 52 20 140 24 $F_H $C_INK
-$appIco = Join-Path $script:Dir 'app.ico'
-if (Test-Path $appIco) { $form.Icon = New-Object System.Drawing.Icon $appIco }
-$lblVer = New-Lbl $form "" 22 670 170 20 $F_Cap $C_MUTE
-
-# 右邊內容區：左上圓角、比視窗底色淺一點（Fluent 視窗的樣子）；往右下超出視窗，只看得到左上角的圓
-$stack = New-Card $form $NavW 0 760 720
-$stack.Radius = 8; $stack.Fill = [Fluent.Theme]::Stack
-
-$pages = @(); $navs = @()
-$names  = '首頁', '打卡記錄', '功能開關', '睡眠與電源', '關於與更新'
-$glyphs = $Icon.Home, $Icon.History, $Icon.Setting, $Icon.Moon, $Icon.Info
-for ($i = 0; $i -lt $names.Count; $i++) {
-    $pg = New-Object System.Windows.Forms.Panel
-    Set-Box $pg 1 8 739 692
-    $pg.BackColor = [Fluent.Theme]::Stack
-    $pg.Visible   = $false
-    [Fluent.Theme]::Buffer($pg)
-    $stack.Controls.Add($pg)
-    $null = New-Lbl $pg $names[$i] 22 14 400 44 $F_Title $C_INK
-    $pages += $pg
-
-    $nb = New-Object Fluent.NavItem
-    $nb.Text  = $names[$i]
-    $nb.Glyph = $glyphs[$i]
-    $nb.Tag   = $i
-    Set-Box $nb 8 (64 + $i * 44) ($NavW - 16) 40
-    $nb.Add_Click({ Show-View $this.Tag })
-    $form.Controls.Add($nb)
-    $navs += $nb
-}
-$pgHome, $pgLog, $pgFeat, $pgPower, $pgAbout = $pages
-
-function Show-View([int]$Idx) {
-    for ($i = 0; $i -lt $pages.Count; $i++) {
-        $pages[$i].Visible = ($i -eq $Idx)
-        $navs[$i].Selected = ($i -eq $Idx)
-    }
-    switch ($Idx) {
-        1 { Update-PunchList }
-        2 { Update-FeatureCards }
-        3 { Update-PowerPage }
-        4 { Update-AboutPage }
-    }
-}
-
-# ── 首頁：狀態列 ──────────────────────────────────────────────
-$tileWifi    = New-Tile $pgHome "WiFi 連線" $Icon.Wifi  24
-$tileNet     = New-Tile $pgHome "網路連通"  $Icon.Globe 200
-$tileMonitor = New-Tile $pgHome "監控程序"  $Icon.Pulse 376
-$tilePunch   = New-Tile $pgHome "下次打卡"  $Icon.Clock 552
-Set-Tile $tileNet "○ 未檢查" $C_MUTE
-
-# ── 首頁：操作 ────────────────────────────────────────────────
-$cardOp = New-Card $pgHome 24 168 690 124
-Add-CardHead $cardOp '' "操作"
-$btnStart = New-Btn $cardOp "啟動監控" 18  46 156 32 $Icon.Play
-$btnStop  = New-Btn $cardOp "停止監控" 182 46 156 32 $Icon.Stop
-$btnLogin = New-Btn $cardOp "立即登入" 346 46 156 32 $Icon.Bolt
-$btnCheck = New-Btn $cardOp "立即檢查" 510 46 162 32 $Icon.Search
-$btnPunch = New-Btn $cardOp "立即打卡" 18  84 320 32 $Icon.Clock -Accent
-$btnLoginQr = New-Btn $cardOp "行動祕書 QR 登入" 346 84 156 32 $Icon.Qr
-$btnLoginPw = New-Btn $cardOp "行動祕書帳密登入" 510 84 162 32 $Icon.Key
-
-# ── 首頁：上次打卡 ────────────────────────────────────────────
-$cardLast = New-Card $pgHome 24 304 690 72
-$null = New-Lbl $cardLast $Icon.History 18 24 24 24 $F_IconL $C_INK
-$null = New-Lbl $cardLast "上次打卡" 52 12 300 22 $F_H $C_INK
-$lblLast = New-Lbl $cardLast "沒有紀錄" 52 36 480 26 $F_Body $C_MUTE
-$btnLastShot = New-Btn $cardLast "看截圖" 554 20 120 32 $Icon.Photo
-$btnLastShot.Enabled = $false
-
-# ── 首頁：日誌 ────────────────────────────────────────────────
-$cardLog = New-Card $pgHome 24 388 690 292
-Add-CardHead $cardLog '' "監控日誌（每 3 秒更新，最後 100 行）"
-$btnRefresh = New-Btn $cardLog "重新整理" 446 10 110 30 $Icon.Refresh
-$btnClear   = New-Btn $cardLog "清除畫面" 564 10 110 30 $Icon.Clear
-$rtbLog = New-Rtb $cardLog 18 50 658 230
-$rtbLog.WordWrap = $false
-
-# ── 打卡記錄頁 ────────────────────────────────────────────────
-$cardRuns = New-Card $pgLog 24 72 690 360
-Add-CardHead $cardRuns '' "最近 60 天的打卡（點一筆看過程）"
-$btnRunsRefresh = New-Btn $cardRuns "重新整理" 564 10 110 30 $Icon.Refresh
-$lvRuns = New-Object System.Windows.Forms.ListView
-Set-Box $lvRuns 12 50 666 298
-$lvRuns.View          = "Details"
-$lvRuns.FullRowSelect = $true
-$lvRuns.MultiSelect   = $false
-$lvRuns.HeaderStyle   = "Nonclickable"
-$lvRuns.BorderStyle   = "None"
-$lvRuns.BackColor     = $C_CARD
-$lvRuns.ForeColor     = $C_INK2
-$lvRuns.Font          = $F_Body
-$lvRuns.SmallImageList = New-Object System.Windows.Forms.ImageList
-$lvRuns.SmallImageList.ImageSize = New-Object System.Drawing.Size(1, 30)   # 只是用來把列高撐到 30
-[void]$lvRuns.Columns.Add("時間", 140)
-[void]$lvRuns.Columns.Add("結果", 70)
-[void]$lvRuns.Columns.Add("內容", 370)
-[void]$lvRuns.Columns.Add("截圖", 60)
-# 整張表自己畫：系統畫法是白底藍色選取，跟這個介面不搭
-$lvRuns.OwnerDraw = $true
-$lvRuns.Add_DrawColumnHeader({
-    $_.Graphics.FillRectangle((New-Object System.Drawing.SolidBrush $C_CARD), $_.Bounds)
-    $_.Graphics.DrawLine((New-Object System.Drawing.Pen ([Fluent.Theme]::Stroke)), $_.Bounds.Left, $_.Bounds.Bottom - 1, $_.Bounds.Right, $_.Bounds.Bottom - 1)
-    $r = $_.Bounds; $r.X += 8
-    [System.Windows.Forms.TextRenderer]::DrawText($_.Graphics, $_.Header.Text, $F_Cap, $r, $C_MUTE,
-        [System.Windows.Forms.TextFormatFlags]'VerticalCenter, Left')
-})
-$lvRuns.Add_DrawItem({ $_.DrawDefault = $false })
-$lvRuns.Add_DrawSubItem({
-    $bg = if ($_.Item.Selected) { [Fluent.Theme]::ControlHover } else { $C_CARD }
-    $_.Graphics.FillRectangle((New-Object System.Drawing.SolidBrush $bg), $_.Bounds)
-    if ($_.Item.Selected -and $_.ColumnIndex -eq 0) {
-        $_.Graphics.FillRectangle((New-Object System.Drawing.SolidBrush $C_ACC), $_.Bounds.Left, $_.Bounds.Top + 7, 3, $_.Bounds.Height - 14)
-    }
-    $fg = if ($_.ColumnIndex -eq 1) { $_.SubItem.ForeColor } elseif ($_.ColumnIndex -eq 0) { $C_INK } else { $C_INK2 }
-    $r = $_.Bounds; $r.X += 8; $r.Width -= 8
-    [System.Windows.Forms.TextRenderer]::DrawText($_.Graphics, $_.SubItem.Text, $F_Body, $r, $fg,
-        [System.Windows.Forms.TextFormatFlags]'VerticalCenter, Left, EndEllipsis')
-})
-[Fluent.Theme]::Buffer($lvRuns)
-$cardRuns.Controls.Add($lvRuns)
-[Fluent.Theme]::DarkScroll($lvRuns)
-
-$cardRunDetail = New-Card $pgLog 24 444 690 236
-Add-CardHead $cardRunDetail '' "這次的過程"
-$btnRunShot = New-Btn $cardRunDetail "看截圖" 564 10 110 30 $Icon.Photo
-$btnRunShot.Enabled = $false
-$rtbRun = New-Rtb $cardRunDetail 18 50 658 174
-
-# ── 功能開關頁 ────────────────────────────────────────────────
-function New-ParamRow([System.Windows.Forms.Control]$Parent, [int]$Y,
-                      [string]$Label, [string]$Value, [string]$Hint) {
-    $null = New-Lbl $Parent $Label 52 ($Y + 7) 176 20 $F_Body $C_INK2
-    $t = New-Field $Parent 232 $Y 160 $Value
-    $null = New-Lbl $Parent $Hint 406 ($Y + 8) 270 20 $F_Cap $C_MUTE
-    return $t
-}
-
-$grpM = New-Card $pgFeat 24 72 690 252
-Add-CardHead $grpM $Icon.Wifi "WiFi 監控"
-$lblMonState = New-Lbl $grpM "" 52 36 400 20 $F_Cap $C_MUTE
-$btnSave     = New-Btn $grpM "儲存參數" 554 16 120 32 $Icon.Save -Accent
-$lblSaveMsg  = New-Lbl $grpM "" 330 52 344 18 $F_Cap $C_GOOD
-$lblSaveMsg.TextAlign = "TopRight"
-# WiFi 名稱只給選、不給打：打錯一個字監控就連不上了。目前只有 guest_tung 打得了卡，以後有別的再加進清單
-$SsidChoices = @('guest_tung')
-$curSsid = Read-Setting "SSID"
-if ($curSsid -and $SsidChoices -notcontains $curSsid) { $SsidChoices += $curSsid }   # 以前手動改過的值也要留著，不然一存就被蓋掉
-$null = New-Lbl $grpM "SSID（WiFi 名稱）" 52 79 176 20 $F_Body $C_INK2
-$cbSSID = New-Combo $grpM 232 73 160 $SsidChoices $SsidChoices $curSsid
-$null = New-Lbl $grpM "目標 WiFi 網路（只能從清單選）" 406 80 270 20 $F_Cap $C_MUTE
-$txPollInterval = New-ParamRow $grpM 108 "PollInterval（秒）" (Read-Setting "PollInterval") "保底輪詢間隔，預設 180"
-$txEventSleep   = New-ParamRow $grpM 144 "EventSleep（秒）"   (Read-Setting "EventSleep")   "事件掃描間隔，預設 3"
-$txDebounceSec  = New-ParamRow $grpM 180 "DebounceSec（秒）"  (Read-Setting "DebounceSec")  "重複觸發冷卻，預設 15"
-$txMaxLogKB     = New-ParamRow $grpM 216 "MaxLogKB（KB）"     (Read-Setting "MaxLogKB")     "日誌大小上限，預設 500"
-# Portal 帳密不在這裡改：wifi-accounts.ps1 是好幾組輪流試的清單，要改直接編輯那個檔
-
-$tgTele  = New-ToggleCard $pgFeat 336 $Icon.Send     "Telegram 指令"
-$btnTeleSetup = New-Btn $tgTele.Card "設定 Telegram" 534 16 140 32 $Icon.Edit -Accent
-$tgBook  = New-ToggleCard $pgFeat 408 $Icon.Calendar "依班表自動打卡"
-$btnShifts = New-Btn $tgBook.Card "編輯班表" 448 16 110 32 $Icon.Edit
-$btnShiftHelp = New-Btn $tgBook.Card "" 408 16 32 32 (G 0xE897)   # 「?」：教怎麼讓 Claude Code 從 OF00 截圖填班表
-$tgBook.Lbl.Width = 350   # 讓出右邊按鈕的位置，不然說明文字會蓋在按鈕上
-
-function Open-ShiftFile {
-    $csv = Join-Path $script:Dir 'data\shifts.csv'
-    if (-not (Test-Path $csv)) {
-        New-Item -ItemType Directory -Force (Split-Path $csv) | Out-Null
-        [IO.File]::WriteAllText($csv, "# 排班表：一行一天，格式「日期,班別代碼」，例如 2026-12-01,9076`r`n", (New-Object Text.UTF8Encoding $true))
-    }
-    Start-Process notepad.exe -ArgumentList "`"$csv`""
-}
-
-# 班表教學：截 OF00 班表 → 貼給 Claude Code，請它填 data\shifts.csv。提示詞可以一鍵複製
-function Show-ShiftHelp {
-    $csv = Join-Path $script:Dir 'data\shifts.csv'
-    $dlg = New-Object System.Windows.Forms.Form
-    $dlg.Text = "怎麼填班表"
-    $dlg.ClientSize = New-Object System.Drawing.Size(560, 510)
-    $dlg.FormBorderStyle = "FixedDialog"; $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
-    $dlg.StartPosition = "CenterParent"
-    $dlg.BackColor = [Fluent.Theme]::Stack; $dlg.ForeColor = $C_INK; $dlg.Font = $F_Body
-    if ($form.Icon) { $dlg.Icon = $form.Icon }
-    $null = New-Lbl $dlg "讓 Claude Code 幫你填班表" 24 18 500 30 $F_Val $C_INK
-    $steps = @(
-        "1. 打開醫院系統的 OF00 班表，切到要填的月份。",
-        "2. 按 Win + Shift + S 截圖，把整個月框進去；日期和班別代碼都要清楚入鏡。",
-        "3. 在這個資料夾開 Claude Code，把截圖貼上（Ctrl + V），再貼上下面這段話送出。",
-        "4. Claude 寫完會列出填了哪些日期，對照截圖檢查；也可以按「開啟班表檔」自己看。"
-    )
-    for ($k = 0; $k -lt $steps.Count; $k++) { $null = New-Lbl $dlg $steps[$k] 24 (60 + $k * 42) 512 40 $F_Body $C_INK2 }
-    $null = New-Lbl $dlg "要貼給 Claude Code 的話：" 24 232 400 20 $F_Cap $C_MUTE
-    $prompt = "附圖是我的 OF00 班表截圖。請把每一天的日期和班別代碼寫進 $csv ，" +
-              "格式一行一天「yyyy-MM-dd,代碼」，例如 2026-12-01,9076。" +
-              "檔案裡已經有的日期就用截圖的覆蓋，其他行（包含 # 開頭的說明）不要動，檔案要存成 UTF-8 with BOM。" +
-              "寫完列出你填了哪些日期和代碼讓我核對，看不清楚的格子要明講，不要用猜的。"
-    $box = New-Card $dlg 24 256 512 138
-    $box.Fill = [Fluent.Theme]::Card
-    $tb = New-Object System.Windows.Forms.TextBox
-    Set-Box $tb 12 10 488 118
-    $tb.Multiline = $true; $tb.ReadOnly = $true; $tb.BorderStyle = "None"; $tb.WordWrap = $true
-    $tb.BackColor = $C_CARD; $tb.ForeColor = $C_INK; $tb.Font = $F_Body
-    $tb.Text = $prompt
-    $box.Controls.Add($tb)
-    $lblCopied = New-Lbl $dlg "" 24 462 204 20 $F_Cap $C_GOOD
-    $bCopy = New-Btn $dlg "複製這段話" 236 454 140 34 (G 0xE8C8) -Accent
-    $bCopy.Add_Click({ [System.Windows.Forms.Clipboard]::SetText($prompt); $lblCopied.Text = "✓ 已複製，貼到 Claude Code 就好" }.GetNewClosure())
-    $bOpen = New-Btn $dlg "開啟班表檔" 384 454 152 34 $Icon.Edit
-    $bOpen.Add_Click({ Open-ShiftFile })
-    $null = New-Lbl $dlg "代碼意義：9076 全天班、908 值班隔天中午下班、906 值班隔天早上下班、100/102 不用打卡。" 24 404 512 36 $F_Cap $C_MUTE
-    $dlg.ActiveControl = $bCopy   # 不然一打開焦點在提示詞框，整段會被反白
-    [Fluent.Theme]::StyleWindow($dlg)
-    [void]$dlg.ShowDialog($form)
-    $dlg.Dispose()
-}
-$btnShiftHelp.Add_Click({ Show-ShiftHelp })
-$tgUpd   = New-ToggleCard $pgFeat 480 $Icon.Sync     "有新版時自動更新"
-
-function Update-FeatureCards {
-    $mRun = Test-MonitorRunning
-    $lblMonState.Text      = if ($mRun) { "● 執行中（啟動／停止在首頁）" } else { "○ 未啟動（啟動／停止在首頁）" }
-    $lblMonState.ForeColor = if ($mRun) { $C_GOOD } else { $C_MUTE }
-
-    $hasBot = Test-Path (Join-Path $script:Dir 'bot-config.ps1')
-    $tgTele.Sw.Visible    = $hasBot
-    $btnTeleSetup.Visible = -not $hasBot
-    if (-not $hasBot) {
-        $tgTele.Lbl.Text = "還沒設定 Telegram，設定好才能用 /punch 等指令和收打卡通知。"
-    } else {
-        $on  = [bool](Get-TaskRow 'TelegramCommands')
-        $run = $on -and (Test-ProcRunning 'telegram-commands\.ps1')
-        Set-Toggle $tgTele $on $(if (-not $on) { "傳指令給 bot 不會有反應，預約的卡照樣會打。" }
-                                 elseif ($run) { "正在背景接收 /punch、/status 等指令。" }
-                                 else          { "現在沒在跑，登入後或一小時內會自動啟動。" })
-    }
-    $book = [bool](Get-TaskRow 'NightlyBook')
-    Set-Toggle $tgBook $book $(if ($book) { "每晚 21:00 照 data\shifts.csv 預約隔天的卡。" } else { "要打卡就傳 /punch，或用 /in、/off 預約。" })
-    $auto = (Read-Setting 'AutoUpdate') -ne '0'   # 沒設定過就算開（預設）
-    Set-Toggle $tgUpd $auto $(if ($auto) { "每天 09:00 有新版就直接更新，更新完 Telegram 通知（預設）。" } else { "每天 09:00 有新版只傳 Telegram 通知，回 /update 才更新。" })
-}
-
-# ── 睡眠與電源頁 ──────────────────────────────────────────────
-$script:Loading = $false   # 程式自己在填選單時不要觸發「使用者改了選項」
-
-# 夜間睡眠：開關＋幾點睡、幾點醒。時間存 settings.ps1 的 $SleepAt / $WakeAt（sleep.ps1 讀），開著的話重新註冊排程才會用新時間
-$tgSleep = New-ToggleCard $pgPower 72 $Icon.Moon "夜間睡眠"
-$tgSleep.Card.Height = 120
-$tgSleep.Lbl.Height = 42   # 說明多一句睡眠種類，要兩行
-function Get-HalfHours([string]$From, [int]$Count) {
-    0..($Count - 1) | ForEach-Object { ([datetime]"2000-01-01 $From").AddMinutes(30 * $_).ToString('HH:mm') }
-}
-$SleepOpts = @(Get-HalfHours '21:00' 13)   # 21:00–03:00
-$WakeOpts  = @(Get-HalfHours '05:00' 11)   # 05:00–10:00
-function Get-SleepSetting([string]$Name, [string]$Default) {
-    $v = Read-Param $script:SettingsFile $Name
-    if ($v -match '^([01]\d|2[0-3]):[0-5]\d$') { $v } else { $Default }
-}
-$null = New-Lbl $tgSleep.Card "幾點睡" 52 83 54 20 $F_Body $C_INK2
-$cbSleepAt = New-Combo $tgSleep.Card 110 78 96 $SleepOpts $SleepOpts '01:00'
-$null = New-Lbl $tgSleep.Card "幾點醒" 226 83 54 20 $F_Body $C_INK2
-$cbWakeAt  = New-Combo $tgSleep.Card 284 78 96 $WakeOpts $WakeOpts '07:00'
-$lblSleepMsg = New-Lbl $tgSleep.Card "" 396 83 280 20 $F_Cap $C_GOOD
-
-# 這台電腦是不是「新式待命」（Modern Standby）：新式的睡著時排程通常照跑，打卡多半不用叫醒（用電池時有些會斷網，不保證）；
-# 舊式的是真的睡死，要靠喚醒計時器叫醒，常常叫不醒或醒了又睡回去，打不了卡。
-# 讀 GetPwrCapabilities 回傳結構第 20 個位元組（AoAc 欄位）；powercfg /a 的文字會照系統語言翻譯，不好判斷
-Add-Type -Namespace Win32 -Name PowrProf -MemberDefinition '[DllImport("powrprof.dll")] public static extern bool GetPwrCapabilities(byte[] caps);'
-$caps = New-Object byte[] 128   # 結構實際 72 bytes，留大一點
-$script:ModernStandby = [Win32.PowrProf]::GetPwrCapabilities($caps) -and $caps[20] -ne 0
-$script:HasLid = $caps[2] -ne 0   # LidPresent：桌機沒有蓋子，就不顯示蓋子那列
-
-# Windows 電源設定：刻意不在這裡改，只顯示插電時目前的值和建議，按鈕直接打開 Windows 的設定頁讓本人自己調。
-# 建議依睡眠種類不同（見上面 $script:ModernStandby）：
-#   兩種都要：睡眠、休眠從不；闔上蓋子不做任何事
-#   新式待命：螢幕一關就進待命，所以要「待命時網路」保持連線；沒有的話螢幕也要設從不
-#   舊式睡眠：關螢幕只是螢幕暗掉，電腦還醒著，設多少都不影響打卡
-function Format-Minutes([int]$M) {
-    if ($M -eq 0) { '從不' } elseif ($M -ge 60 -and $M % 60 -eq 0) { "$($M / 60) 小時" } else { "$M 分鐘" }
-}
-# 讀插電時的值：powercfg 的輸出會照系統語言翻譯，但最後兩個 0x 數值固定是「插電、用電池」。
-# 用 /qh 才讀得到隱藏的設定（待命時網路、蓋子）；讀不到回 -1
-function Get-PowerAc([string]$Sub, [string]$Key) {
-    $hex = @(powercfg /qh SCHEME_CURRENT $Sub $Key | Select-String '0x[0-9a-fA-F]{8}' | ForEach-Object { $_.Matches[0].Value })
-    if ($hex.Count -lt 2) { return -1 }
-    [int][Convert]::ToInt64($hex[-2], 16)
-}
-# 每列回傳 @(狀態, 文字)：狀態 ok / warn / na
-function Get-PowerAdvice {
-    $scr = Get-PowerAc SUB_VIDEO VIDEOIDLE; $slp = Get-PowerAc SUB_SLEEP STANDBYIDLE
-    $hib = Get-PowerAc SUB_SLEEP HIBERNATEIDLE; $lid = Get-PowerAc SUB_BUTTONS LIDACTION
-    $net = if ($script:ModernStandby) { Get-PowerAc SUB_NONE CONNECTIVITYINSTANDBY } else { -1 }
-    $rows = @()
-    $rows += , $(if ($slp -lt 0) { 'na', '睡眠：讀不到' } elseif ($slp -eq 0) { 'ok', '睡眠：從不' } else { 'warn', "睡眠：$(Format-Minutes ([Math]::Round($slp / 60)))（建議改成從不）" })
-    $rows += , $(if ($hib -lt 0) { 'na', '休眠：讀不到' } elseif ($hib -eq 0) { 'ok', '休眠：從不' } else { 'warn', "休眠：$(Format-Minutes ([Math]::Round($hib / 60)))（建議改成從不）" })
-    if ($script:ModernStandby) {
-        $rows += , $(switch ($net) { 1 { 'ok', '待命時網路：保持連線（螢幕關掉、待命中也能打卡）' }
-                                     0 { 'warn', '待命時網路：中斷（螢幕一關就斷網；這項不好改，把關閉螢幕設成從不就好）' }
-                                     2 { 'warn', '待命時網路：由 Windows 決定（可能斷網；把關閉螢幕設成從不最保險）' }
-                                     default { 'na', '待命時網路：讀不到' } })
-        $scrTxt = if ($scr -le 0) { '從不' } else { Format-Minutes ([Math]::Round($scr / 60)) }
-        $rows += , $(if ($scr -lt 0) { 'na', '關閉螢幕：讀不到' }
-                     elseif ($scr -eq 0 -or $net -eq 1) { 'ok', "關閉螢幕：$scrTxt$(if ($scr -gt 0) { '（待命時網路有連著，可以）' })" }
-                     else { 'warn', "關閉螢幕：$scrTxt（這台螢幕一關就待命、可能斷網，建議改成從不）" })
-    } else {
-        $rows += , $(if ($scr -lt 0) { 'na', '關閉螢幕：讀不到' }
-                     else { 'ok', "關閉螢幕：$(if ($scr -eq 0) { '從不' } else { Format-Minutes ([Math]::Round($scr / 60)) })（舊式睡眠只是螢幕暗掉，不影響打卡）" })
-    }
-    if ($script:HasLid) {
-        $rows += , $(if ($lid -lt 0) { 'na', '闔上蓋子：讀不到' } elseif ($lid -eq 0) { 'ok', '闔上蓋子：不做任何事' }
-                     else { 'warn', "闔上蓋子：$(@('', '睡眠', '休眠', '關機')[[Math]::Min($lid, 3)])（建議改成「不做任何事」，在控制台的「電源選項」改）" })
-    }
-    $rows
-}
-$cardPw = New-Card $pgPower 24 204 690 290
-Add-CardHead $cardPw (G 0xE7E8) "Windows 電源設定"
-$btnPwOpen = New-Btn $cardPw "開啟電源設定" 520 16 154 32 (G 0xE8A7) -Accent
-$lblPwKind = New-Lbl $cardPw "" 52 40 460 20 $F_Body $C_INK
-$null = New-Lbl $cardPw ("打卡時間記得插著電。下面打勾的不用動，有 ⚠ 的照括號裡的建議改。`n" +
-                         "按右上角的按鈕會打開 Windows 的設定頁，自己改；改完回到這裡，下面會更新成新的值。") 52 64 620 40 $F_Cap $C_INK2
-$null = New-Lbl $cardPw "目前插電時：" 52 112 200 20 $F_Cap $C_MUTE
-$PowerLbls = foreach ($r in 0..4) { New-Lbl $cardPw "" 52 (134 + $r * 28) 620 26 $F_Body $C_INK2 }
-$btnPwOpen.Add_Click({ Start-Process 'ms-settings:powersleep' })
-# 從 Windows 設定頁切回來時重讀，讓使用者馬上看到改好的值
-$form.Add_Activated({ if ($pgPower.Visible) { Update-PowerPage } })
-
-function Update-PowerPage {
-    $script:Loading = $true
-    try {
-        $sleep = [bool](Get-TaskRow 'NightSleep')
-        $sAt = Get-SleepSetting 'SleepAt' '01:00'; $wAt = Get-SleepSetting 'WakeAt' '07:00'
-        $kind = if ($script:ModernStandby) { "這台是新式待命，睡著通常不影響打卡。" } else { "⚠ 這台是舊式睡眠，睡著後常叫不醒、打不了卡，不建議開。" }
-        Set-Toggle $tgSleep $sleep $(if ($sleep) { "$sAt 閒置 10 分鐘就睡，$wAt 叫醒；值班夜和傳過 /sleepoff 的晚上不睡。$kind" } else { "電腦不會自己睡。$kind" })
-        $so = @($SleepOpts + $sAt | Select-Object -Unique); $wo = @($WakeOpts + $wAt | Select-Object -Unique)
-        Set-ComboItems $cbSleepAt $so $so $sAt
-        Set-ComboItems $cbWakeAt  $wo $wo $wAt
-        $lblPwKind.Text = if ($script:ModernStandby) { "這台是新式待命：螢幕一關就待命，重點是待命時網路要連著。" } else { "這台是舊式睡眠：重點是不能睡著，螢幕關掉沒關係。" }
-        $adv = @(Get-PowerAdvice)
-        for ($r = 0; $r -lt $PowerLbls.Count; $r++) {
-            if ($r -ge $adv.Count) { $PowerLbls[$r].Text = ''; continue }
-            $st, $txt = $adv[$r]
-            $PowerLbls[$r].Text      = $(switch ($st) { 'ok' { "✓ $txt" } 'warn' { "⚠ $txt" } default { $txt } })
-            $PowerLbls[$r].ForeColor = $(switch ($st) { 'ok' { $C_GOOD } 'warn' { $C_WARN } default { $C_MUTE } })
-        }
-    } finally { $script:Loading = $false }
-}
-
-# 改睡覺／起床時間：至少要隔 3 小時（離起床 2 小時內就不睡了，太短等於沒睡）
-$onSleepTime = {
-    if ($script:Loading) { return }
-    $s = Get-ComboValue $cbSleepAt; $w = Get-ComboValue $cbWakeAt
-    $span = ((([TimeSpan]$w) - ([TimeSpan]$s)).TotalMinutes + 1440) % 1440
-    if ($span -lt 180) {
-        $lblSleepMsg.Text = "✕ 沒存：睡和醒至少要隔 3 小時"; $lblSleepMsg.ForeColor = $C_CRIT
-        return
-    }
-    try {
-        Write-Setting 'SleepAt' $s
-        Write-Setting 'WakeAt'  $w
-        if (Get-TaskRow 'NightSleep') { [void](Invoke-ScriptUI (Join-Path $script:Dir 'sleep.ps1') @('-Install') 30) }   # 用新時間重新註冊
-        $lblSleepMsg.Text = "✓ 已改成 $s 睡、$w 醒"; $lblSleepMsg.ForeColor = $C_GOOD
-    } catch {
-        $lblSleepMsg.Text = "✕ 存不進去：$($_.Exception.Message)"; $lblSleepMsg.ForeColor = $C_CRIT
-    }
-    Update-PowerPage
-}
-$cbSleepAt.Add_SelectedIndexChanged($onSleepTime)
-$cbWakeAt.Add_SelectedIndexChanged($onSleepTime)
-
-# ── 關於與更新頁 ──────────────────────────────────────────────
-$cardVer = New-Card $pgAbout 24 72 690 154
-Add-CardHead $cardVer $Icon.Info "目前版本"
-# 版本說明是 commit 訊息第一行，常常很長：給三行高，再長就用「…」收尾
-$lblCurVer = New-Lbl $cardVer "" 52 38 620 62 $F_Body $C_INK2
-$lblCurVer.AutoEllipsis = $true
-$tipVer = New-Object System.Windows.Forms.ToolTip   # 被「…」截掉時，滑鼠停上去看完整內容
-$btnChkUpd = New-Btn $cardVer "檢查更新"   52  106 124 32 $Icon.Search
-$btnApply  = New-Btn $cardVer "立即更新"   184 106 124 32 $Icon.Download -Accent
-$btnRollbk = New-Btn $cardVer "還原上一版" 316 106 132 32 $Icon.Undo
-$lblUpdMsg = New-Lbl $cardVer "" 460 114 214 20 $F_Cap $C_MUTE
-$btnApply.Enabled = $false
-
-$cardNew = New-Card $pgAbout 24 238 690 205
-Add-CardHead $cardNew '' "GitHub 上的新版內容"
-$btnGitHub = New-Btn $cardNew "GitHub" 566 12 110 32
-$ghPng = Join-Path $script:Dir 'github.png'
-# 讀成記憶體裡的圖，不鎖住檔案，更新時才蓋得過去。
-# 舊版 update.ps1 不會帶 .png 過來，從舊版更新的第一次可能還沒有這張圖，就先只顯示文字
-if (Test-Path $ghPng) {
-    try { $btnGitHub.Mark = [System.Drawing.Image]::FromStream([IO.MemoryStream]::new([IO.File]::ReadAllBytes($ghPng))) } catch {}
-}
-$btnGitHub.Add_Click({ Start-Process "https://github.com/$script:Repo" })
-$rtbNew = New-Rtb $cardNew 18 50 658 143
-$rtbNew.Text = "按「檢查更新」看看有沒有新版。"
-
-$cardUpdLog = New-Card $pgAbout 24 455 690 225
-Add-CardHead $cardUpdLog '' "更新紀錄（data\update.log）"
-$rtbUpdLog = New-Rtb $cardUpdLog 18 50 658 163
-
-function Get-VersionLine {
-    $v = @(Get-Content $script:VersionFile -Encoding UTF8 -ErrorAction SilentlyContinue)
-    if (-not $v) { return @{ Sha = ''; Label = '未知（還沒透過自動更新裝過）' } }
-    $sha = "$($v[0])".Trim()
-    $label = if ($v.Count -ge 2 -and $v[1]) { "$($v[1])（$($sha.Substring(0, [Math]::Min(7, $sha.Length))))" } else { $sha.Substring(0, [Math]::Min(7, $sha.Length)) }
-    @{ Sha = $sha; Label = $label }
-}
-
-function Update-AboutPage {
-    $ver = Get-VersionLine
-    $lblCurVer.Text = $ver.Label
-    $tipVer.SetToolTip($lblCurVer, $ver.Label)
-    $lblVer.Text    = "版本 $(if ($ver.Sha) { $ver.Sha.Substring(0, [Math]::Min(7, $ver.Sha.Length)) } else { '?' })"
-    $btnRollbk.Enabled = (Test-Path (Join-Path $script:Dir 'data\backup')) -and (Test-Path (Join-Path $script:Dir 'data\backup-version.txt'))
-    $log = Join-Path $script:Dir 'data\update.log'
-    $rtbUpdLog.Text = if (Test-Path $log) { (Get-Content $log -Encoding UTF8 -Tail 30) -join "`r`n" } else { "還沒有更新紀錄。" }
-    $rtbUpdLog.SelectionStart = $rtbUpdLog.TextLength; $rtbUpdLog.ScrollToCaret()
-}
-
-# ══════════════════════════════════════════════════════════════
-# 狀態更新
-# ══════════════════════════════════════════════════════════════
-
-function Update-Status {
-    if (Get-WifiConnected) { Set-Tile $tileWifi "● $($script:SSID)" $C_GOOD }
-    else                   { Set-Tile $tileWifi "● 未連線" $C_CRIT }
-
-    $mRun = Test-MonitorRunning
-    if ($mRun) { Set-Tile $tileMonitor "● 執行中" $C_GOOD }
-    else       { Set-Tile $tileMonitor "○ 未啟動" $C_MUTE }
-    $btnStart.Enabled = -not $mRun
-    $btnStop.Enabled  = $mRun
-
-    $next = $PunchTasks | ForEach-Object { Get-TaskRow $_ } |
-        Where-Object { $_ -and $_.Enabled -and $_.Next } | ForEach-Object Next | Sort-Object | Select-Object -First 1
-    if ($next) { Set-Tile $tilePunch "● $($next.ToString('MM/dd HH:mm'))" $C_GOOD }
-    else       { Set-Tile $tilePunch "○ 沒有預約" $C_MUTE }
-}
-
-$script:LogStamp = [datetime]::MinValue
-function Update-LogView([bool]$Force = $false) {
-    if (-not (Test-Path $script:LogFile)) { return }
-    $stamp = (Get-Item $script:LogFile).LastWriteTime
-    if (-not $Force -and $stamp -eq $script:LogStamp) { return }
-    $script:LogStamp = $stamp
-
-    $lines = Get-Content $script:LogFile -Tail 100 -ErrorAction SilentlyContinue
-    if ($null -eq $lines) { return }
-
-    $rtbLog.SuspendLayout()
-    $rtbLog.Clear()
-    foreach ($line in $lines) {
-        $color = $C_INK2
-        if     ($line -match "登入成功|網路已恢復|\[OK\]")              { $color = $C_GOOD }
-        elseif ($line -match "失敗|無法上網|\[FAIL\]|Error|connection") { $color = $C_CRIT }
-        elseif ($line -match "重連觸發|定時保底|重新連接|送出")           { $color = $C_WARN }
-        elseif ($line -match "===|監控啟動|WiFi 監控")                   { $color = $C_ACC  }
-        $rtbLog.SelectionStart  = $rtbLog.TextLength
-        $rtbLog.SelectionLength = 0
-        $rtbLog.SelectionColor  = $color
-        $rtbLog.AppendText("$line`n")
-    }
-    $rtbLog.ResumeLayout()
-    $rtbLog.SelectionStart = $rtbLog.TextLength
-    $rtbLog.ScrollToCaret()
-}
-
-# 打卡記錄只在記錄檔有變時重讀（一個月的 log 有幾百 KB，每 3 秒重拆太浪費）
-$script:Runs = @()
-$script:RunsStamp = ''
-function Update-Runs([bool]$Force = $false) {
-    $files = @(Get-ChildItem "$script:PunchLogDir\*" -ErrorAction SilentlyContinue)
-    $stamp = "$($files.Count) $(($files | Sort-Object LastWriteTime | Select-Object -Last 1).LastWriteTime.Ticks)"
-    if (-not $Force -and $stamp -eq $script:RunsStamp) { return $false }
-    $script:RunsStamp = $stamp
-    $script:Runs = Get-PunchRuns
-    $true
-}
-
-function Update-LastPunch {
-    $last = $script:Runs | Where-Object { $_.Kind -ne 'test' } | Select-Object -First 1
-    if (-not $last) { $lblLast.Text = "沒有紀錄"; $lblLast.ForeColor = $C_MUTE; $btnLastShot.Enabled = $false; return }
-    $lblLast.Text      = "$($last.Start.ToString('MM/dd HH:mm'))　$($KindText[$last.Kind])　$($last.Info)"
-    $lblLast.ForeColor = $KindColor[$last.Kind]
-    $btnLastShot.Tag     = $last.Shot
-    $btnLastShot.Enabled = [bool]$last.Shot
-}
-
-function Update-PunchList([bool]$Force = $false) {
-    if (-not (Update-Runs $Force) -and $lvRuns.Items.Count) { return }
-    $lvRuns.BeginUpdate()
-    $lvRuns.Items.Clear()
-    foreach ($r in $script:Runs) {
-        $it = New-Object System.Windows.Forms.ListViewItem($r.Start.ToString('yyyy-MM-dd HH:mm'))
-        $it.UseItemStyleForSubItems = $false
-        $sub = $it.SubItems.Add($KindText[$r.Kind]); $sub.ForeColor = $KindColor[$r.Kind]
-        [void]$it.SubItems.Add($r.Info)
-        [void]$it.SubItems.Add($(if ($r.Shot) { '有' } else { '' }))
-        $it.Tag = $r
-        [void]$lvRuns.Items.Add($it)
-    }
-    $lvRuns.EndUpdate()
-    $lvRuns.Columns[3].Width = -2   # 最後一欄撐滿剩下的寬度，不然標題列右邊會露出一塊系統白底
-    $rtbRun.Text = if ($script:Runs) { "點上面任一筆看這次的過程。" } else { "還沒有打卡紀錄。" }
-    $btnRunShot.Enabled = $false
-    Update-LastPunch
-}
-
-# ══════════════════════════════════════════════════════════════
-# 事件
-# ══════════════════════════════════════════════════════════════
-
-$btnStart.Add_Click({ Start-MonitorNow; Start-Sleep -Milliseconds 600; Update-Status })
-$btnStop.Add_Click({
-    Stop-MonitorNow; Start-Sleep -Milliseconds 600
-    # 開機自啟的監控是用最高權限跑的（要能重啟網卡），一般權限停不掉，改用管理員再停一次
-    if (Test-MonitorRunning) {
-        $ok = Invoke-Elevated ("Stop-ScheduledTask -TaskName '$MonitorTask' -ErrorAction SilentlyContinue; " +
-            "Get-CimInstance Win32_Process -Filter `"Name='powershell.exe'`" | Where-Object { `$_.CommandLine -match 'wifi-monitor\.ps1' } | " +
-            "ForEach-Object { Stop-Process -Id `$_.ProcessId -Force }")
-        Start-Sleep -Milliseconds 600
-        if (Test-MonitorRunning) {
-            [System.Windows.Forms.MessageBox]::Show(
-                $(if ($ok) { "還是停不下來，請重開電腦或稍後再試。" } else { "監控要用系統管理員權限才停得掉，剛剛的確認視窗按「是」就可以。" }),
-                "無法停止") | Out-Null
-        }
-    }
-    Update-Status
+$S = [hashtable]::Synchronized(@{
+    Stop = $false; Seq = 0; State = $null; Set = $null; Upd = $null; Refresh = $false; Restart = $false
+    Sent = 0; Done = 0   # 畫面只加 Sent、背景只加 Done，相等代表都做完了
+    Cmd  = New-Object 'Collections.Concurrent.ConcurrentQueue[string]'
+    Msg  = New-Object 'Collections.Concurrent.ConcurrentQueue[object]'
+    Wake = New-Object Threading.AutoResetEvent $false
 })
 
-$btnLogin.Add_Click({
-    Start-Process powershell.exe -WindowStyle Normal `
-        -ArgumentList "-ExecutionPolicy Bypass -File `"$script:LoginScript`""
-})
+$Worker = {
+    param($S, $Dir)
+    $script:Dir = $Dir
+    . (Join-Path $Dir 'dashboard-lib.ps1')
+    $script:SSID = Read-Setting 'SSID'
 
-$btnPunch.Add_Click({
-    $r = [System.Windows.Forms.MessageBox]::Show(
-        "確定要立即打卡？（會實際送出打卡）", "確認打卡",
-        [System.Windows.Forms.MessageBoxButtons]::YesNo,
-        [System.Windows.Forms.MessageBoxIcon]::Question)
-    if ($r -eq [System.Windows.Forms.DialogResult]::Yes) {
-        Start-Process powershell.exe -WindowStyle Normal `
-            -ArgumentList "-ExecutionPolicy Bypass -File `"$script:CheckinScript`""
-    }
-})
-
-# 用自動打卡同一個 Chrome 設定檔開行動祕書（打卡網頁）：登入過期時在這裡登入，之後自動打卡就認得
-function Open-PunchLogin([switch]$Password) {
-    $title = "行動祕書登入"
-    # 打卡進行中別開：同一個設定檔的視窗會併進正在被自動操作的 Chrome，打卡結束時也會被一起關掉
-    if (Test-ProcRunning 'auto-checkin-v2\.ps1(?!.*-Open)') {   # 排除自己按出來的 -Open
-        [System.Windows.Forms.MessageBox]::Show("正在打卡，等打卡結束（約 1–2 分鐘）再開。", $title) | Out-Null
-        return
-    }
-    $p = Start-Process powershell.exe -WindowStyle Hidden -PassThru `
-        -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$script:CheckinScript`" -Open$(if ($Password) { ' -Password' })"
-    $null = $p.Handle   # 先拿住，不然 PS 5.1 結束後讀不到 ExitCode
-    # 不用 Start-Process -Wait：它會連 Chrome（子程序）一起等。-Open 開完就結束，幾秒內就有結果
-    $done = $p.WaitForExit(25000)
-    if ($done -and $p.ExitCode -eq 1) {
-        [System.Windows.Forms.MessageBox]::Show("找不到 Chrome，請先安裝 Google Chrome。", $title) | Out-Null
-        return
-    }
-    $how = if (-not $Password) { "在打開的視窗按「開啟掃描」，掃 A000 的登入 QR Code。" }
-           elseif ($done -and $p.ExitCode -eq 0) { "在打開的視窗輸入帳號（t＋員工號）和密碼登入。" }
-           else { "沒有切到帳密畫面。停在「行動登入」的話，連點標題 5 下；已經進到首頁就是登入過了；沒看到新視窗，請先關掉舊的再按一次。" }
-    # 自動打卡開始時會強制關掉這個設定檔的 Chrome，沒正常關掉的話剛登入的狀態可能沒存到
-    [System.Windows.Forms.MessageBox]::Show("$how`n`n登入完請把那個視窗關掉，登入狀態才會存好。", $title) | Out-Null
-}
-$btnLoginQr.Add_Click({ Open-PunchLogin })
-$btnLoginPw.Add_Click({ Open-PunchLogin -Password })
-
-$btnCheck.Add_Click({
-    $btnCheck.Enabled = $false; $btnCheck.Text = "檢查中..."
-    Set-Tile $tileNet "○ 檢查中..." $C_MUTE
-    $job = Start-Job -ScriptBlock {
+    function Test-Online {
         foreach ($c in @(
-            @{ Uri = "http://connectivitycheck.gstatic.com/generate_204"; Code = 204; Body = $null },
-            @{ Uri = "http://www.msftconnecttest.com/connecttest.txt";    Code = 200; Body = "Microsoft Connect Test" }
+            @{ Uri = 'http://connectivitycheck.gstatic.com/generate_204'; Code = 204; Body = $null },
+            @{ Uri = 'http://www.msftconnecttest.com/connecttest.txt';    Code = 200; Body = 'Microsoft Connect Test' }
         )) {
             try {
                 $r = Invoke-WebRequest -Uri $c.Uri -UseBasicParsing -TimeoutSec 5 -ErrorAction Stop
                 if ($r.StatusCode -eq $c.Code -and (-not $c.Body -or $r.Content -match $c.Body)) { return $true }
             } catch {}
         }
-        return $false
+        $false
     }
-    $online = Wait-JobUI $job 12
-    if ($online) { Set-Tile $tileNet "● 正常" $C_GOOD }
-    else         { Set-Tile $tileNet "● 無法連外" $C_CRIT }
-    $btnCheck.Enabled = $true; $btnCheck.Text = "立即檢查"
-})
 
-$btnRefresh.Add_Click({ Update-LogView $true })
-$btnClear.Add_Click({ $rtbLog.Clear() })
-$btnLastShot.Add_Click({ if ($this.Tag -and (Test-Path $this.Tag)) { Start-Process $this.Tag } })
-
-$btnRunsRefresh.Add_Click({ Update-PunchList $true })
-$lvRuns.Add_SelectedIndexChanged({
-    if ($lvRuns.SelectedItems.Count -eq 0) { return }
-    $r = $lvRuns.SelectedItems[0].Tag
-    $rtbRun.Text = $r.Detail
-    $btnRunShot.Tag     = $r.Shot
-    $btnRunShot.Enabled = [bool]$r.Shot
-})
-$btnRunShot.Add_Click({ if ($this.Tag -and (Test-Path $this.Tag)) { Start-Process $this.Tag } })
-
-$btnSave.Add_Click({
-    # 寫壞了監控腳本會整個跑不起來，先擋掉空白和非數字
-    $bad = @(@($txPollInterval, $txEventSleep, $txDebounceSec, $txMaxLogKB) | Where-Object { $_.Text -notmatch '^[1-9]\d*$' })
-    $ssid = Get-ComboValue $cbSSID
-    if (-not $ssid -or $bad) {
-        $lblSaveMsg.Text      = "✕ 沒有儲存：秒數和 KB 要填正整數"
-        $lblSaveMsg.ForeColor = $C_CRIT
-        return
-    }
-    try {
-        Write-Setting "SSID"         $ssid
-        Write-Setting "PollInterval" $txPollInterval.Text
-        Write-Setting "EventSleep"   $txEventSleep.Text
-        Write-Setting "DebounceSec"  $txDebounceSec.Text
-        Write-Setting "MaxLogKB"     $txMaxLogKB.Text
-        $script:SSID = $ssid
-        $lblSaveMsg.Text      = "✓ 已儲存 $(Get-Date -Format 'HH:mm:ss')，監控幾秒內會自動套用"
-        $lblSaveMsg.ForeColor = $C_GOOD
-    } catch {
-        $lblSaveMsg.Text      = "✕ 儲存失敗：$($_.Exception.Message)"
-        $lblSaveMsg.ForeColor = $C_CRIT
-    }
-})
-
-# 開關都只是註冊／刪除自己帳號的排程，一般權限就夠
-$btnTeleSetup.Add_Click({
-    # 設定過程要在視窗裡貼金鑰，所以開看得到的視窗
-    Start-Process powershell.exe -ArgumentList "-ExecutionPolicy Bypass -File `"$(Join-Path $script:Dir 'setup-telegram.ps1')`""
-})
-$tgTele.Sw.Add_Click({
-    $this.Enabled = $false
-    if (Get-TaskRow 'TelegramCommands') {
-        try { Unregister-ScheduledTask -TaskName TelegramCommands -Confirm:$false -ErrorAction Stop } catch {}
-        Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.CommandLine -match 'telegram-commands\.ps1' } |
-            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-    } else {
-        [void](Invoke-ScriptUI (Join-Path $script:Dir 'punch\telegram-commands.ps1') @('-Install') 30)
-        try { Start-ScheduledTask -TaskName TelegramCommands -ErrorAction Stop } catch {}
-        Start-Sleep -Milliseconds 800
-    }
-    $this.Enabled = $true
-    Update-FeatureCards
-})
-
-$tgBook.Sw.Add_Click({
-    $this.Enabled = $false
-    if (Get-TaskRow 'NightlyBook') {
-        try { Unregister-ScheduledTask -TaskName NightlyBook -Confirm:$false -ErrorAction Stop } catch {}
-    } else {
-        [void](Invoke-ScriptUI (Join-Path $script:Dir 'punch\nightly-book.ps1') @('-Install') 30)
-        $csv = Join-Path $script:Dir 'data\shifts.csv'
-        if (-not (Get-Content $csv -ErrorAction SilentlyContinue | Where-Object { $_ -match '^\d{4}-' })) {
-            [System.Windows.Forms.MessageBox]::Show(
-                "已開啟，但 data\shifts.csv 還沒有班表，沒有班表就不會自動預約。`n按「編輯班表」填進去，一行一天，例如 2026-12-01,9076。", "還沒有班表") | Out-Null
+    function Stop-Monitor {
+        Stop-MonitorNow; Start-Sleep -Milliseconds 600
+        if (-not (Test-MonitorRunning)) { return }
+        # 開機自啟的監控是用最高權限跑的（要能重啟網卡），一般權限停不掉，改用管理員再停一次
+        $ok = Invoke-Elevated ("Stop-ScheduledTask -TaskName '$MonitorTask' -ErrorAction SilentlyContinue; " +
+            "Get-CimInstance Win32_Process -Filter `"Name='powershell.exe'`" | Where-Object { `$_.CommandLine -match 'wifi-monitor\.ps1' } | " +
+            "ForEach-Object { Stop-Process -Id `$_.ProcessId -Force }")
+        Start-Sleep -Milliseconds 600
+        if (Test-MonitorRunning) {
+            $S.Msg.Enqueue(@('監控沒有停止', $(if ($ok) { '請重新開機，或稍後再試一次。' } else { '停止監控需要系統管理員權限，請在確認視窗按「是」。' })))
         }
     }
-    $this.Enabled = $true
-    Update-FeatureCards
-})
-$btnShifts.Add_Click({ Open-ShiftFile })
 
-# 夜間睡眠開關：開＝註冊 NightSleep/MorningWake 排程，關＝刪掉（實際動作在 sleep.ps1）
-$tgSleep.Sw.Add_Click({
-    $this.Enabled = $false
-    $arg = if (Get-TaskRow 'NightSleep') { '-Uninstall' } else { '-Install' }
-    # 舊式睡眠的電腦要開之前先警告，預設按鈕是「否」
-    if ($arg -eq '-Install' -and -not $script:ModernStandby) {
-        $r = [System.Windows.Forms.MessageBox]::Show(
-            "這台電腦是舊式睡眠：睡著後網路會斷、程式全停，要靠排程叫醒，常常叫不醒或醒了又睡回去，早上就打不了卡。`n`n不建議開。確定還是要開？",
-            "夜間睡眠", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning,
-            [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
-        if ($r -ne [System.Windows.Forms.DialogResult]::Yes) { $this.Enabled = $true; return }
+    # 用自動打卡同一個 Chrome 設定檔開行動祕書：在這裡登入，之後自動打卡就認得
+    function Open-PunchLogin([switch]$Password) {
+        # 打卡進行中別開：同一個設定檔的視窗會併進正在被自動操作的 Chrome，打卡結束時也會被一起關掉
+        if (Test-ProcRunning 'auto-checkin-v2\.ps1(?!.*-Open)') { $S.Msg.Enqueue(@('正在打卡', '等打卡結束（約 1–2 分鐘）再登入。')); return }
+        $p = Start-Process powershell.exe -WindowStyle Hidden -PassThru `
+            -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$script:CheckinScript`" -Open$(if ($Password) { ' -Password' })"
+        $null = $p.Handle   # 先拿住，不然 PS 5.1 結束後讀不到 ExitCode
+        $done = $p.WaitForExit(25000)
+        if ($done -and $p.ExitCode -eq 1) { $S.Msg.Enqueue(@('找不到 Chrome', '請先安裝 Google Chrome。')); return }
+        $how = if (-not $Password) { '在打開的視窗按「開啟掃描」，掃 A000 的登入 QR Code。' }
+               elseif ($done -and $p.ExitCode -eq 0) { '在打開的視窗輸入帳號（t＋員工號）和密碼。' }
+               else { '沒有切到帳密畫面。停在「行動登入」的話，連點標題 5 下；已經進到首頁就是登入過了；沒看到新視窗，請先關掉舊的再按一次。' }
+        $S.Msg.Enqueue(@('登入行動祕書', "$how`n`n登入完請把那個視窗關掉，登入狀態才會存好。"))
     }
-    [void](Invoke-ScriptUI (Join-Path $script:Dir 'sleep.ps1') @($arg) 30)
-    # 自己打開的就寫旗標，update.ps1「幫大家關一次夜間睡眠」才不會把它關掉
-    if ($arg -eq '-Install' -and (Get-TaskRow 'NightSleep')) {
+
+    # 跑一支腳本並等它結束；回傳有沒有在時間內跑完
+    function Invoke-Script([string]$File, [string]$Arguments, [int]$MaxSec = 30) {
+        $p = Start-Process powershell.exe -WindowStyle Hidden -PassThru -ArgumentList "-NoProfile -ExecutionPolicy Bypass -NonInteractive -File `"$(Join-Path $script:Dir $File)`" $Arguments"
+        $p.WaitForExit($MaxSec * 1000)
+    }
+    function Remove-Task([string]$Name) { try { Unregister-ScheduledTask -TaskName $Name -Confirm:$false -ErrorAction Stop } catch {} }
+
+    function Set-Telegram([bool]$On) {
+        if ($On) {
+            [void](Invoke-Script 'punch\telegram-commands.ps1' '-Install')
+            try { Start-ScheduledTask -TaskName TelegramCommands -ErrorAction Stop } catch {}
+            Start-Sleep -Milliseconds 800
+        } else {
+            Remove-Task 'TelegramCommands'
+            Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+                Where-Object { $_.CommandLine -match 'telegram-commands\.ps1' } |
+                ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        }
+    }
+
+    function Set-Book([bool]$On) {
+        if (-not $On) { Remove-Task 'NightlyBook'; return }
+        [void](Invoke-Script 'punch\nightly-book.ps1' '-Install')
+        if (-not (Get-Content (Join-Path $script:Dir 'data\shifts.csv') -ErrorAction SilentlyContinue | Where-Object { $_ -match '^\d{4}-' })) {
+            $S.Msg.Enqueue(@('還沒有班表', '功能已開啟，但沒有班表就不會預約。按「編輯班表」填進去，一行一天，例如 2026-12-01,9076。'))
+        }
+    }
+
+    # 開＝註冊 NightSleep／MorningWake 排程，關＝刪掉（實際動作在 sleep.ps1）
+    function Set-Sleep([bool]$On) {
+        [void](Invoke-Script 'sleep.ps1' $(if ($On) { '-Install' } else { '-Uninstall' }))
+        if (-not $On -or -not (Get-TaskRow 'NightSleep')) { return }
+        # 自己打開的就寫旗標，update.ps1「幫大家關一次夜間睡眠」才不會把它關掉
         try { Set-Content (Join-Path $script:Dir 'data\sleep-reset.done') (Get-Date -Format 'yyyy-MM-dd') } catch {}
         # sleep.ps1 用一般權限可能改不到「允許喚醒計時器」；還是停用的話才跳 UAC 補改（最後兩個 0x 是插電、用電池）
         $hex = @(powercfg /qh SCHEME_CURRENT SUB_SLEEP RTCWAKE | Select-String '0x[0-9a-fA-F]{8}' | ForEach-Object { $_.Matches[0].Value })
         if ($hex.Count -ge 2 -and $hex[-2..-1] -contains '0x00000000') {
             $ok = Invoke-Elevated ('powercfg /setacvalueindex SCHEME_CURRENT SUB_SLEEP RTCWAKE 1; ' +
                 'powercfg /setdcvalueindex SCHEME_CURRENT SUB_SLEEP RTCWAKE 1; powercfg /setactive SCHEME_CURRENT')
-            if (-not $ok) {
-                [System.Windows.Forms.MessageBox]::Show(
-                    "夜間睡眠已開啟，但「允許喚醒計時器」沒打開，早上可能叫不醒電腦。`n要打開的話，把開關關掉再開一次，確認視窗按「是」。", "夜間睡眠") | Out-Null
-            }
+            if (-not $ok) { $S.Msg.Enqueue(@('早上可能叫不醒電腦', '夜間睡眠已開啟，但「允許喚醒計時器」沒有打開。把開關關掉再開一次，確認視窗按「是」。')) }
         }
     }
-    $this.Enabled = $true
-    Update-PowerPage
-})
 
-$tgUpd.Sw.Add_Click({
-    $new = if ((Read-Setting 'AutoUpdate') -ne '0') { '0' } else { '1' }
-    try { Write-Setting 'AutoUpdate' $new } catch {
-        [System.Windows.Forms.MessageBox]::Show("存不進 settings.ps1：$($_.Exception.Message)", "儲存失敗") | Out-Null
-    }
-    Update-FeatureCards
-})
-
-# 檢查更新：直接問 GitHub，列出本機版本之後的每一筆改動（不經過 update.ps1，免得順手傳 Telegram）
-$btnChkUpd.Add_Click({
-    $btnChkUpd.Enabled = $false; $lblUpdMsg.Text = "檢查中..."; $lblUpdMsg.ForeColor = $C_MUTE
-    $local = (Get-VersionLine).Sha
-    $job = Start-Job -ArgumentList $script:Repo, $script:Branch, $local -ScriptBlock {
-        param($Repo, $Branch, $Local)
+    # 直接問 GitHub，列出本機版本之後的每一筆改動（不經過 update.ps1，免得順手傳 Telegram）
+    function Get-Update {
+        $repo = Read-Param $script:UpdateScript 'Repo'; $branch = Read-Param $script:UpdateScript 'Branch'
+        $local = (Get-VersionLine).Sha
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $line = { param($c) "$("$($c.author.date)".Substring(0, 10))　$(($c.message -split "`n")[0])" }
         try {
-            $c = Invoke-RestMethod "https://api.github.com/repos/$Repo/commits/$Branch" -TimeoutSec 15
+            $c = Invoke-RestMethod "https://api.github.com/repos/$repo/commits/$branch" -TimeoutSec 15
+            if ($c.sha -eq $local) { return @{ Kind = 'latest' } }
             $list = @()
-            if ($Local -and $Local -ne $c.sha) {
-                try {
-                    $cmp  = Invoke-RestMethod "https://api.github.com/repos/$Repo/compare/$Local...$($c.sha)" -TimeoutSec 15
-                    $list = @($cmp.commits | ForEach-Object { "• $("$($_.commit.author.date)".Substring(0, 10))　$(($_.commit.message -split "`n")[0])" })
-                } catch {}
+            if ($local) {
+                try { $list = @((Invoke-RestMethod "https://api.github.com/repos/$repo/compare/$local...$($c.sha)" -TimeoutSec 15).commits | ForEach-Object { & $line $_.commit }) } catch {}
             }
-            if (-not $list) { $list = @("• $("$($c.commit.author.date)".Substring(0, 10))　$(($c.commit.message -split "`n")[0])") }
-            [pscustomobject]@{ Ok = $true; Sha = $c.sha; List = $list }
-        } catch { [pscustomobject]@{ Ok = $false; Err = $_.Exception.Message } }
+            if (-not $list) { $list = @(& $line $c.commit) }
+            @{ Kind = 'new'; List = $list }
+        } catch { @{ Kind = 'fail'; Err = $_.Exception.Message } }
     }
-    $r = Wait-JobUI $job 40
-    if (-not $r -or -not $r.Ok) {
-        $lblUpdMsg.Text = "✕ 連不上 GitHub"; $lblUpdMsg.ForeColor = $C_CRIT
-        $rtbNew.Text = "檢查失敗：$(if ($r) { $r.Err } else { '逾時' })"
-        $btnApply.Enabled = $false
-    } elseif ($r.Sha -eq $local) {
-        $lblUpdMsg.Text = "✓ 已經是最新版"; $lblUpdMsg.ForeColor = $C_GOOD
-        $rtbNew.Text = "目前就是 GitHub 上的最新版。"
-        $btnApply.Enabled = $false
-    } else {
-        $lblUpdMsg.Text = "有新版"; $lblUpdMsg.ForeColor = $C_WARN
-        $rtbNew.Text = "按「立即更新」會裝這些改動：`r`n`r`n" + ($r.List -join "`r`n")
-        $btnApply.Enabled = $true
-    }
-    $btnChkUpd.Enabled = $true
-})
 
-# 更新／退版後版本真的換了，就開一份新的控制面板再關掉自己，新介面馬上生效。
-# 有捷徑就走捷徑（跟使用者自己點一樣）；沒有就用跟捷徑同一行指令。
-# 不能用 Start-Process -WindowStyle Hidden：Windows 會把「隱藏」套到新程式的第一個視窗，控制面板就開了但看不見
-function Restart-IfChanged([string]$OldSha) {
-    if ((Get-VersionLine).Sha -eq $OldSha) { return $false }
-    $lnk = @((Join-Path $script:Dir 'WiFi 控制面板.lnk'),
-             (Join-Path ([Environment]::GetFolderPath('Desktop')) 'WiFi 控制面板.lnk')) |
-           Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-    try {
-        if ($lnk) { Start-Process -FilePath $lnk -ErrorAction Stop }
-        else {
-            Start-Process "$env:SystemRoot\System32\conhost.exe" -ErrorAction Stop `
-                -ArgumentList "--headless powershell.exe -ExecutionPolicy Bypass -File `"$(Join-Path $script:Dir 'wifi-dashboard.ps1')`""
-        }
-    } catch {   # 開不起來（例如被防毒擋）就不關自己，免得什麼都不見
-        $lblUpdMsg.Text = "完成，重開控制面板才會看到新介面"; $lblUpdMsg.ForeColor = $C_GOOD
-        $btnChkUpd.Enabled = $true
-        return $true
+    function Invoke-Update([string]$Mode) {
+        $before = (Get-VersionLine).Sha
+        $done = Invoke-Script 'update.ps1' "$Mode -Quiet" 900   # 打卡進行中會等最多 10 分鐘
+        $S.Upd = $null
+        if ((Get-VersionLine).Sha -ne $before) { $S.Restart = $true; return }
+        $S.Msg.Enqueue(@('版本沒有變', $(if ($done) { '原因請看「進階」裡的更新紀錄。' } else { '還在執行，稍後看「進階」裡的更新紀錄。' })))
     }
-    $form.Close()
-    return $true
+
+    # 設定頁要的資料。要開好幾個 powercfg，所以只在打開設定頁、切回視窗或改了設定時才讀
+    function Get-SettingsState {
+        $tele = [bool](Get-TaskRow 'TelegramCommands'); $ver = Get-VersionLine
+        @{
+            HasBot = Test-Path (Join-Path $script:Dir 'bot-config.ps1'); Tele = $tele; TeleRun = $tele -and (Test-ProcRunning 'telegram-commands\.ps1')
+            Book = [bool](Get-TaskRow 'NightlyBook'); Auto = (Read-Setting 'AutoUpdate') -ne '0'   # 沒設定過就算開（預設）
+            Sleep = [bool](Get-TaskRow 'NightSleep'); SleepAt = Get-SleepSetting 'SleepAt' '01:00'; WakeAt = Get-SleepSetting 'WakeAt' '07:00'
+            Modern = $script:ModernStandby; Advice = @(Get-PowerAdvice); Version = $ver.Label
+            CanRollback = (Test-Path (Join-Path $script:Dir 'data\backup')) -and (Test-Path (Join-Path $script:Dir 'data\backup-version.txt'))
+        }
+    }
+
+    $online = $null; $wasWifi = $false; $stamp = $null; $runs = @(); $sig = ''
+    while (-not $S.Stop) {
+        try {
+            $cmd = $null; $ran = 0
+            while ($S.Cmd.TryDequeue([ref]$cmd)) {
+                $name, $arg = $cmd -split ' ', 2
+                switch ($name) {
+                    'tele'  { Set-Telegram ($arg -eq '1') }
+                    'book'  { Set-Book ($arg -eq '1') }
+                    'sleep' { Set-Sleep ($arg -eq '1') }
+                    'check' { $S.Upd = Get-Update }
+                    'apply' { Invoke-Update '-Apply' }
+                    'rollback' { Invoke-Update '-Rollback' }
+                    'start' { Start-MonitorNow; Start-Sleep -Milliseconds 600 }
+                    'stop'  { Stop-Monitor }
+                    'net'   { $online = Test-Online; $S.Seq++ }
+                    'qr'    { Open-PunchLogin }
+                    'pw'    { Open-PunchLogin -Password }
+                }
+                $ran++; $S.Refresh = $true
+            }
+            $script:SSID = Read-Setting 'SSID'   # 設定頁可能剛改過
+            $wifi = Get-WifiConnected
+            if ($wifi -and -not $wasWifi) { $online = Test-Online }   # 剛連上才查一次，之後要按「檢查網路」
+            $wasWifi = $wifi
+
+            $next = foreach ($t in $PunchTasks) {
+                $r = Get-TaskRow $t
+                if ($r -and $r.Enabled -and $r.Next) { [pscustomobject]@{ At = $r.Next; Kind = $(if ($t -like 'PunchIn*') { '上班卡' } else { '下班卡' }) } }
+            }
+            # 打卡記錄只在檔案有變時重讀（一個月的 log 有幾百 KB）
+            $files = @(Get-ChildItem "$script:PunchLogDir\*" -ErrorAction SilentlyContinue)
+            $now = "$($files.Count) $(($files | Sort-Object LastWriteTime | Select-Object -Last 1).LastWriteTime.Ticks)"
+            if ($now -ne $stamp) { $stamp = $now; $runs = @(Get-PunchRuns) }
+
+            $S.State = @{ Ssid = $script:SSID; Wifi = $wifi; Online = $online; Monitor = (Test-MonitorRunning); Next = @($next | Sort-Object At)[0]; Runs = $runs }
+            $new = "$wifi $online $($S.State.Monitor) $($S.State.Next.At) $stamp"
+            $dirty = $new -ne $sig; $sig = $new
+            if ($S.Refresh) { $S.Refresh = $false; $S.Set = Get-SettingsState; $dirty = $true }
+        } catch { $S.Error = "$_"; $dirty = $true }
+        $S.Done += $ran   # 出錯也要算做完，開關才會恢復可以按
+        if ($dirty) { $S.Seq++ }
+        [void]$S.Wake.WaitOne(3000)
+    }
 }
 
-$btnApply.Add_Click({
-    $btnApply.Enabled = $false; $btnChkUpd.Enabled = $false; $btnRollbk.Enabled = $false
-    $lblUpdMsg.Text = "更新中..."; $lblUpdMsg.ForeColor = $C_MUTE
-    $old = (Get-VersionLine).Sha
-    $done = Invoke-ScriptUI $script:UpdateScript @('-Apply', '-Quiet') 900   # 打卡進行中會等最多 10 分鐘
-    if (Restart-IfChanged $old) { return }   # 關掉之後不要再動已經關掉的畫面
-    Update-AboutPage
-    $lblUpdMsg.Text = if ($done) { "跑完了但版本沒變，看下面的更新紀錄" } else { "還在跑，稍後看更新紀錄" }
-    $lblUpdMsg.ForeColor = if ($done) { $C_GOOD } else { $C_WARN }
-    $btnChkUpd.Enabled = $true
-})
-
-$btnRollbk.Add_Click({
-    $r = [System.Windows.Forms.MessageBox]::Show(
-        "確定要還原至上一版本？已還原的版本不會再自動安裝。", "還原上一版",
-        [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
-    if ($r -ne [System.Windows.Forms.DialogResult]::Yes) { return }
-    $btnRollbk.Enabled = $false; $btnApply.Enabled = $false
-    $lblUpdMsg.Text = "還原中..."; $lblUpdMsg.ForeColor = $C_MUTE
-    $old = (Get-VersionLine).Sha
-    $done = Invoke-ScriptUI $script:UpdateScript @('-Rollback', '-Quiet') 900
-    if (Restart-IfChanged $old) { return }   # 關掉之後不要再動已經關掉的畫面
-    Update-AboutPage
-    $lblUpdMsg.Text = if ($done) { "跑完了但版本沒變，看下面的更新紀錄" } else { "還在跑，稍後看更新紀錄" }
-    $lblUpdMsg.ForeColor = if ($done) { $C_GOOD } else { $C_WARN }
-})
+function Send-Cmd([string]$Name) { $S.Sent++; $S.Cmd.Enqueue($Name); [void]$S.Wake.Set() }
 
 # ══════════════════════════════════════════════════════════════
-# 定時更新 + 啟動
+# 把狀態畫到畫面上
 # ══════════════════════════════════════════════════════════════
 
-$timer = New-Object System.Windows.Forms.Timer
-$timer.Interval = 3000
+$KindText = @{ ok = '成功'; fail = '失敗'; test = '測試'; unknown = '未完成' }
+
+function Format-When([datetime]$T) {
+    $d = switch (($T.Date - (Get-Date).Date).Days) { -1 { '昨天' } 0 { '今天' } 1 { '明天' } default { $T.ToString('M/d') } }
+    "$d $($T.ToString('HH:mm'))"
+}
+
+function Set-Status([string]$Color, [string]$Head, [string]$Sub, [string]$Fix, [string]$Action) {
+    $ui.Dot.SetResourceReference([Windows.Shapes.Shape]::FillProperty, $Color)
+    $ui.Headline.Text = $Head; $ui.Subline.Text = $Sub
+    $ui.FixBtn.Content = $Fix; $ui.FixBtn.Tag = $Action
+    $ui.FixBtn.Visibility = if ($Fix) { 'Visible' } else { 'Collapsed' }
+}
+
+$script:LoginAt = [datetime]::MinValue   # 按過重新登入之後，就不再提醒之前那次的登入過期
+function Update-View {
+    $st = $S.State
+    if (-not $st) { return }
+    $SSID = $st.Ssid
+    $last = $st.Runs | Where-Object { $_.Kind -ne 'test' } | Select-Object -First 1
+    $mon = if ($st.Monitor) { '監控執行中' } else { '監控已停止' }
+
+    if (-not $st.Wifi) {
+        Set-Status 'Crit' "沒有連上 $SSID" $(if ($st.Monitor) { '監控執行中，會自動重連' } else { '監控已停止，不會自動重連' }) '登入 WiFi' 'login'
+    } elseif ($st.Online -eq $false) {
+        Set-Status 'Warn' '已連上，但不能上網' "可能還沒登入 $SSID，$mon" '登入 WiFi' 'login'
+    } elseif ($last.Info -match '登入過期' -and $last.Start -gt $script:LoginAt) {
+        Set-Status 'Warn' '行動祕書登入過期' '重新登入後才能打卡' '重新登入' 'qr'
+    } elseif (-not $st.Monitor) {
+        Set-Status 'Warn' "已連上 $SSID" '監控已停止，斷線時不會自動重連' '啟動監控' 'start'
+    } else {
+        Set-Status 'Good' "已連上 $SSID" '可以上網，監控執行中' '' ''
+    }
+    $ui.MiMonitor.Content = if ($st.Monitor) { '停止監控' } else { '啟動監控' }
+
+    $ui.LastText.Text = if ($last) { "上次　$(Format-When $last.Start)　$($KindText[$last.Kind])" } else { '' }
+    $ui.NextText.Text = if ($st.Next) { "下次　$(Format-When $st.Next.At)　$($st.Next.Kind)" } else { '沒有預約打卡' }
+
+    $ui.Runs.ItemsSource = @($st.Runs | ForEach-Object {
+        $w = Format-When $_.Start
+        [pscustomobject]@{ When = $w; Kind = $_.Kind; KindText = $KindText[$_.Kind]; Info = $_.Info; Shot = $_.Shot; HasShot = [bool]$_.Shot; Detail = $_.Detail; Label = "$w $($KindText[$_.Kind]) $($_.Info)" }
+    })
+    $ui.Empty.Visibility = if ($st.Runs) { 'Collapsed' } else { 'Visible' }
+    Update-Day
+}
+
+# 今天 0–24 點的時間軸：實心點是打過的卡，空心圈是預約，細線是現在
+function Update-Day {
+    $c = $ui.Day; $w = $c.ActualWidth
+    $c.Children.Clear()
+    if ($w -lt 50) { return }
+    $x = { param([datetime]$t) $t.TimeOfDay.TotalHours / 24 * $w }
+    $add = {
+        param($el, [double]$left, [double]$top, [string]$fill, [string]$stroke)
+        if ($fill)   { $el.SetResourceReference([Windows.Shapes.Shape]::FillProperty, $fill) }
+        if ($stroke) { $el.SetResourceReference([Windows.Shapes.Shape]::StrokeProperty, $stroke) }
+        [Windows.Controls.Canvas]::SetLeft($el, $left); [Windows.Controls.Canvas]::SetTop($el, $top); [void]$c.Children.Add($el)
+    }
+    $bar = { param($len) New-Object Windows.Shapes.Rectangle -Property @{ Width = [Math]::Max(0, $len); Height = 3; RadiusX = 1.5; RadiusY = 1.5 } }
+    $nowX = & $x (Get-Date)
+    & $add (& $bar $w) 0 13 'Line'
+    $past = & $bar $nowX; $past.Opacity = 0.45; & $add $past 0 13 'Accent'
+    foreach ($h in 0, 6, 12, 18, 24) {
+        $t = New-Object Windows.Controls.TextBlock -Property @{ Text = "$h"; FontSize = 11; Width = 30 }
+        $t.TextAlignment = if ($h -eq 0) { 'Left' } elseif ($h -eq 24) { 'Right' } else { 'Center' }
+        $t.SetResourceReference([Windows.Controls.TextBlock]::ForegroundProperty, 'Text3')
+        [Windows.Controls.Canvas]::SetLeft($t, $(if ($h -eq 0) { 0 } elseif ($h -eq 24) { $w - 30 } else { $h / 24 * $w - 15 })); [Windows.Controls.Canvas]::SetTop($t, 28)
+        [void]$c.Children.Add($t)
+    }
+    & $add (New-Object Windows.Shapes.Rectangle -Property @{ Width = 1.5; Height = 17 }) ($nowX - 0.75) 6 'Text2'
+    $today = (Get-Date).Date
+    $color = @{ ok = 'Good'; fail = 'Crit'; unknown = 'Warn' }
+    foreach ($r in $S.State.Runs) {
+        if ($r.Start.Date -ne $today -or $r.Kind -eq 'test') { continue }
+        $e = New-Object Windows.Shapes.Ellipse -Property @{ Width = 11; Height = 11; ToolTip = "$($r.Start.ToString('HH:mm')) $($KindText[$r.Kind])" }
+        & $add $e ((& $x $r.Start) - 5.5) 9 $color[$r.Kind]
+    }
+    $n = $S.State.Next
+    if ($n -and $n.At.Date -eq $today) {
+        $e = New-Object Windows.Shapes.Ellipse -Property @{ Width = 12; Height = 12; StrokeThickness = 2; ToolTip = "預約 $($n.At.ToString('HH:mm')) $($n.Kind)" }
+        & $add $e ((& $x $n.At) - 6) 8.5 'Bg' 'Accent'
+    }
+}
+
+# ══════════════════════════════════════════════════════════════
+# 確認與說明視窗
+# ══════════════════════════════════════════════════════════════
+
+function Show-Dialog([string]$Title, [string]$Text, [string]$Cancel = '知道了', [string]$Ok = '', [scriptblock]$OnOk = $null) {
+    $ui.DlgTitle.Text = $Title; $ui.DlgText.Text = $Text; $ui.DlgCancel.Content = $Cancel; $ui.DlgOk.Content = $Ok
+    $ui.DlgOk.Visibility = if ($Ok) { 'Visible' } else { 'Collapsed' }
+    $script:OnOk = $OnOk
+    $script:Back = [Windows.Input.Keyboard]::FocusedElement
+    $ui.Over.Visibility = 'Visible'
+    [void]$ui.DlgCancel.Focus()   # 預設停在取消，誤按 Enter 不會真的打卡
+}
+function Hide-Dialog { $ui.Over.Visibility = 'Collapsed'; if ($script:Back) { [void]$script:Back.Focus() } }
+
+$ui.DlgCancel.Add_Click({ Hide-Dialog })
+$ui.DlgOk.Add_Click({ Hide-Dialog; if ($script:OnOk) { & $script:OnOk } })
+
+# ══════════════════════════════════════════════════════════════
+# 操作
+# ══════════════════════════════════════════════════════════════
+
+$script:Punch = $null
+function Start-Punch {
+    $script:Punch = Start-Process powershell.exe -WindowStyle Normal -PassThru -ArgumentList "-ExecutionPolicy Bypass -File `"$script:CheckinScript`""
+    $script:PunchAt = Get-Date
+    $ui.PunchBtn.IsEnabled = $false; $ui.PunchBtn.Content = '打卡中…'
+}
+function Start-Login { Start-Process powershell.exe -WindowStyle Normal -ArgumentList "-ExecutionPolicy Bypass -File `"$script:LoginScript`"" }
+
+function Invoke-Action([string]$Name) {
+    switch ($Name) {
+        'login' { Start-Login }
+        { $_ -in 'qr', 'pw' } { $script:LoginAt = Get-Date; Send-Cmd $Name; Update-View }
+        'net'   { $ui.Subline.Text = '正在檢查網路…'; Send-Cmd 'net' }
+        default { $ui.Subline.Text = if ($Name -eq 'start') { '正在啟動監控…' } else { '正在停止監控…' }; Send-Cmd $Name }
+    }
+}
+
+$ui.PunchBtn.Add_Click({
+    if (Test-ProcRunning 'auto-checkin-v2\.ps1(?!.*-Open)') { Show-Dialog '正在打卡' '已經有一筆打卡在進行，約 1–2 分鐘會完成。'; return }
+    Show-Dialog '現在打卡？' "會送出 $(Get-Date -Format 'HH:mm') 的打卡，送出後不能取消。" '取消' '打卡' { Start-Punch }
+})
+$ui.FixBtn.Add_Click({ Invoke-Action $this.Tag })
+
+$script:MoreClosed = [datetime]::MinValue
+$ui.More.Add_Closed({ $script:MoreClosed = Get-Date })
+$ui.MoreBtn.Add_Click({
+    if (((Get-Date) - $script:MoreClosed).TotalMilliseconds -lt 250) { return }   # 開著時再按一次是關掉，不要馬上又打開
+    $ui.More.IsOpen = $true; [void]$ui.MiLogin.Focus()
+})
+$ui.MoreItems.Add_PreviewKeyDown({ if ($_.Key -eq 'Escape') { $ui.More.IsOpen = $false; [void]$ui.MoreBtn.Focus(); $_.Handled = $true } })
+foreach ($p in @{ MiLogin = 'login'; MiNet = 'net'; MiQr = 'qr'; MiPw = 'pw' }.GetEnumerator()) {
+    $ui[$p.Key].Tag = $p.Value
+    $ui[$p.Key].Add_Click({ $ui.More.IsOpen = $false; Invoke-Action $this.Tag })
+}
+$ui.MiMonitor.Add_Click({ $ui.More.IsOpen = $false; Invoke-Action $(if ($S.State.Monitor) { 'stop' } else { 'start' }) })
+$ui.Runs.AddHandler([Windows.Controls.Primitives.ButtonBase]::ClickEvent, [Windows.RoutedEventHandler]{
+    $r = $_.OriginalSource.Tag
+    $script:Shot = $r.Shot
+    Show-Dialog "$($r.When)　$($r.KindText)" $r.Detail '關閉' $(if ($r.Shot) { '看截圖' }) { if (Test-Path $script:Shot) { Start-Process $script:Shot } }
+})
+$ui.Day.Add_SizeChanged({ if ($S.State) { Update-Day } })
+
+# ══════════════════════════════════════════════════════════════
+# 設定頁
+# ══════════════════════════════════════════════════════════════
+
+$Fields = [ordered]@{ PPoll = 'PollInterval'; PEvent = 'EventSleep'; PDebounce = 'DebounceSec'; PMaxLog = 'MaxLogKB' }
+$script:Filling = $false   # 程式自己在填選單時，不要當成使用者改了選項
+
+function Show-Page([bool]$Set) {
+    $on, $off = if ($Set) { $ui.Settings, $ui.Home } else { $ui.Home, $ui.Settings }
+    $off.Visibility = 'Collapsed'; $on.Visibility = 'Visible'
+    $ui.BackBtn.Visibility = if ($Set) { 'Visible' } else { 'Collapsed' }
+    foreach ($n in 'Brand', 'SetBtn', 'MoreBtn') { $ui[$n].Visibility = if ($Set) { 'Collapsed' } else { 'Visible' } }
+    if ([Windows.SystemParameters]::ClientAreaAnimation) {   # 設定從右邊進來，返回時原路回去
+        $t = New-Object Windows.Media.TranslateTransform; $on.RenderTransform = $t
+        $a = New-Object Windows.Media.Animation.DoubleAnimation $(if ($Set) { 20 } else { -20 }), 0, ([TimeSpan]::FromMilliseconds(170))
+        $a.EasingFunction = New-Object Windows.Media.Animation.CubicEase
+        $t.BeginAnimation([Windows.Media.TranslateTransform]::XProperty, $a)
+    }
+    if ($Set) {
+        $script:Filling = $true
+        # WiFi 名稱只給選、不給打：打錯一個字監控就連不上了。以前手動改過的值也留在清單裡
+        $cur = Read-Setting 'SSID'
+        $ui.PSsid.ItemsSource = @(@('guest_tung', $cur) | Where-Object { $_ } | Select-Object -Unique); $ui.PSsid.SelectedItem = $cur
+        foreach ($k in $Fields.Keys) { $ui[$k].Text = Read-Setting $Fields[$k] }
+        $script:Filling = $false
+        $ui.SaveMsg.Text = ''
+        Update-Settings; $S.Refresh = $true; [void]$S.Wake.Set()
+        [void]$ui.BackBtn.Focus()
+    } else { [void]$ui.SetBtn.Focus() }
+}
+
+function Get-HalfHours([string]$From, [int]$Count) { 0..($Count - 1) | ForEach-Object { ([datetime]"2000-01-01 $From").AddMinutes(30 * $_).ToString('HH:mm') } }
+
+function Update-Settings {
+    $q = $S.Set; $idle = $S.Sent -eq $S.Done
+    foreach ($n in 'TeleSw', 'BookSw', 'AutoSw', 'SleepSw', 'SleepAt', 'WakeAt', 'Check', 'Apply', 'Rollback') { $ui[$n].IsEnabled = $idle -and $q }
+    if (-not $q) { return }
+    $script:Filling = $true
+    if ($idle) {   # 還在處理時別把開關撥回去
+        $ui.TeleSw.IsChecked = $q.Tele; $ui.BookSw.IsChecked = $q.Book; $ui.AutoSw.IsChecked = $q.Auto; $ui.SleepSw.IsChecked = $q.Sleep
+        $ui.SleepAt.ItemsSource = @(@(Get-HalfHours '21:00' 13) + $q.SleepAt | Select-Object -Unique); $ui.SleepAt.SelectedItem = $q.SleepAt
+        $ui.WakeAt.ItemsSource  = @(@(Get-HalfHours '05:00' 11) + $q.WakeAt  | Select-Object -Unique); $ui.WakeAt.SelectedItem  = $q.WakeAt
+        $ui.Check.Content = '檢查更新'; $ui.Apply.Content = '立即更新'; $ui.Rollback.Content = '還原上一版'
+    }
+    $script:Filling = $false
+    $ui.TeleSw.Visibility = if ($q.HasBot) { 'Visible' } else { 'Collapsed' }
+    $ui.TeleSetup.Visibility = if ($q.HasBot) { 'Collapsed' } else { 'Visible' }
+    $ui.TeleSub.Text = if (-not $q.HasBot) { '設定好才能用 /punch 等指令和收通知' }
+                       elseif (-not $q.Tele) { '傳指令不會有反應，已預約的卡照樣會打' }
+                       elseif ($q.TeleRun) { '正在接收 /punch、/status 等指令' } else { '還沒啟動，登入後或一小時內會自動啟動' }
+    $ui.BookSub.Text = if ($q.Book) { '每晚 21:00 預約隔天的卡' } else { '改用 /punch 打卡，或用 /in、/off 預約' }
+    $ui.AutoSub.Text = if ($q.Auto) { '每天 09:00 檢查，有新版就安裝' } else { '有新版只傳 Telegram 通知，回 /update 才安裝' }
+    $ui.SleepSub.Text = if (-not $q.Modern) { '這台睡著後常叫不醒、打不了卡，不建議開' }
+                        elseif ($q.Sleep) { '閒置 10 分鐘就睡，值班夜不睡' } else { '電腦不會自己睡' }
+    $ui.SleepSub.SetResourceReference([Windows.Controls.TextBlock]::ForegroundProperty, $(if (-not $q.Modern -and $q.Sleep) { 'Warn' } else { 'Text2' }))
+    $bad = @($q.Advice | Where-Object { $_[0] -eq 'warn' } | ForEach-Object { $_[1] })
+    $ui.PowerSub.Text = if ($bad) { $bad -join "`n" } else { '都設好了，插著電就能準時打卡' }
+    $ui.PowerSub.SetResourceReference([Windows.Controls.TextBlock]::ForegroundProperty, $(if ($bad) { 'Warn' } else { 'Text2' }))
+    $ui.VerSub.Text = $q.Version
+    $ui.Rollback.Visibility = if ($q.CanRollback) { 'Visible' } else { 'Collapsed' }
+    $u = $S.Upd
+    $ui.NewBox.Visibility = if ($u) { 'Visible' } else { 'Collapsed' }
+    if ($u) {
+        $ui.Apply.Visibility = if ($u.Kind -eq 'new') { 'Visible' } else { 'Collapsed' }
+        $ui.NewHead.Text = @{ latest = '已經是最新版'; new = '有新版'; fail = '連不上 GitHub' }[$u.Kind]
+        $ui.NewText.Text = "$(if ($u.Kind -eq 'new') { $u.List -join "`n" } else { $u.Err })"
+        $ui.NewText.Visibility = if ($ui.NewText.Text) { 'Visible' } else { 'Collapsed' }
+    }
+}
+
+function Update-Logs {
+    foreach ($p in @(@('MonLog', $script:LogFile, 100), @('UpdLog', (Join-Path $script:Dir 'data\update.log'), 30))) {
+        $t = if (Test-Path $p[1]) { (Get-Content $p[1] -Encoding UTF8 -Tail $p[2] -ErrorAction SilentlyContinue) -join "`r`n" } else { '還沒有紀錄' }
+        if ($ui[$p[0]].Text -ne $t) { $ui[$p[0]].Text = $t; $ui[$p[0]].ScrollToEnd() }
+    }
+}
+
+# 送出一個設定變更；做完之前相關開關都先不能按
+function Send-Setting([string]$Cmd) { Send-Cmd $Cmd; Update-Settings }
+
+$ui.SetBtn.Add_Click({ Show-Page $true })
+$ui.BackBtn.Add_Click({ Show-Page $false })
+$win.Add_Activated({ if ($ui.Settings.IsVisible) { $S.Refresh = $true; [void]$S.Wake.Set() } })   # 從 Windows 設定切回來時重讀
+$win.Add_PreviewKeyDown({ if ($_.Key -eq 'Escape' -and $ui.Settings.IsVisible -and -not $ui.Over.IsVisible -and -not $ui.SleepAt.IsDropDownOpen -and -not $ui.WakeAt.IsDropDownOpen -and -not $ui.PSsid.IsDropDownOpen) { Show-Page $false; $_.Handled = $true } })
+
+$ui.TeleSetup.Add_Click({ Start-Process powershell.exe -ArgumentList "-ExecutionPolicy Bypass -File `"$(Join-Path $script:Dir 'setup-telegram.ps1')`"" })   # 要貼金鑰，所以開看得到的視窗
+$ui.TeleSw.Add_Click({ Send-Setting "tele $([int]$this.IsChecked)" })
+$ui.BookSw.Add_Click({ Send-Setting "book $([int]$this.IsChecked)" })
+$ui.AutoSw.Add_Click({
+    try { Write-Setting 'AutoUpdate' "$([int]$this.IsChecked)" } catch { Show-Dialog '沒有儲存' $_.Exception.Message }
+    $S.Refresh = $true; [void]$S.Wake.Set()
+})
+$ui.SleepSw.Add_Click({
+    if ($this.IsChecked -and -not $S.Set.Modern) {
+        $this.IsChecked = $false
+        Show-Dialog '不建議開啟夜間睡眠' '這台電腦睡著後網路會斷、程式全停，常常叫不醒或醒了又睡回去，早上就打不了卡。' '不開' '還是要開' { $ui.SleepSw.IsChecked = $true; Send-Setting 'sleep 1' }
+        return
+    }
+    Send-Setting "sleep $([int]$this.IsChecked)"
+})
+$onTime = {
+    if ($script:Filling) { return }
+    $a = $ui.SleepAt.SelectedItem; $b = $ui.WakeAt.SelectedItem
+    # 至少隔 3 小時：離起床 2 小時內就不睡了，太短等於沒睡
+    if (((([TimeSpan]$b) - ([TimeSpan]$a)).TotalMinutes + 1440) % 1440 -lt 180) { Update-Settings; Show-Dialog '時間太近' '睡和醒至少要隔 3 小時。'; return }
+    try { Write-Setting 'SleepAt' $a; Write-Setting 'WakeAt' $b } catch { Show-Dialog '沒有儲存' $_.Exception.Message; return }
+    if ($S.Set.Sleep) { Send-Setting 'sleep 1' } else { $S.Refresh = $true; [void]$S.Wake.Set() }   # 開著的話要用新時間重新註冊
+}
+$ui.SleepAt.Add_SelectionChanged($onTime); $ui.WakeAt.Add_SelectionChanged($onTime)
+$ui.PowerOpen.Add_Click({ Start-Process 'ms-settings:powersleep' })
+
+$ShiftCsv = Join-Path $script:Dir 'data\shifts.csv'
+$ui.ShiftEdit.Add_Click({
+    if (-not (Test-Path $ShiftCsv)) {
+        New-Item -ItemType Directory -Force (Split-Path $ShiftCsv) | Out-Null
+        [IO.File]::WriteAllText($ShiftCsv, "# 排班表：一行一天，格式「日期,班別代碼」，例如 2026-12-01,9076`r`n", (New-Object Text.UTF8Encoding $true))
+    }
+    Start-Process notepad.exe -ArgumentList "`"$ShiftCsv`""
+})
+$ui.ShiftHelp.Add_Click({
+    Show-Dialog '讓 Claude Code 幫你填班表' (@(
+        '1. 打開醫院系統的 OF00 班表，切到要填的月份。'
+        '2. 按 Win + Shift + S 截圖，整個月的日期和班別代碼都要清楚入鏡。'
+        '3. 在這個資料夾開 Claude Code，貼上截圖和提示詞送出。'
+        '4. 對照截圖，檢查它列出的日期。'
+        ''
+        '9076 全天班、908 值班隔天中午下班、906 值班隔天早上下班、100／102 不用打卡。') -join "`n") '關閉' '複製提示詞' {
+        [Windows.Clipboard]::SetText("附圖是我的 OF00 班表截圖。請把每一天的日期和班別代碼寫進 $ShiftCsv ，" +
+            '格式一行一天「yyyy-MM-dd,代碼」，例如 2026-12-01,9076。' +
+            '檔案裡已經有的日期就用截圖的覆蓋，其他行（包含 # 開頭的說明）不要動，檔案要存成 UTF-8 with BOM。' +
+            '寫完列出你填了哪些日期和代碼讓我核對，看不清楚的格子要明講，不要用猜的。')
+        $ui.BookSub.Text = '提示詞已複製，貼到 Claude Code 就好'
+    }
+})
+
+$ui.Check.Add_Click({ $this.Content = '檢查中…'; Send-Setting 'check' })
+$ui.Apply.Add_Click({ $this.Content = '更新中…'; Send-Setting 'apply' })
+$ui.Rollback.Add_Click({ Show-Dialog '還原上一版？' '還原後，現在這一版不會再自動安裝。' '取消' '還原' { $ui.Rollback.Content = '還原中…'; Send-Setting 'rollback' } })
+
+$ui.AdvBtn.Add_Click({
+    $open = $ui.Adv.Visibility -ne 'Visible'
+    $ui.Adv.Visibility = if ($open) { 'Visible' } else { 'Collapsed' }
+    $ui.AdvArrow.Text = [string][char]$(if ($open) { 0xE70E } else { 0xE70D })
+    if ($open) { Update-Logs; $ui.AdvBtn.BringIntoView() }
+})
+$ui.SaveBtn.Add_Click({
+    # 寫壞了監控腳本會整個跑不起來，先擋掉空白和非數字
+    $color = 'Crit'
+    if (-not $ui.PSsid.SelectedItem -or ($Fields.Keys | Where-Object { $ui[$_].Text -notmatch '^[1-9]\d*$' })) { $ui.SaveMsg.Text = '沒有儲存：秒數和 KB 要填正整數' }
+    else {
+        try {
+            Write-Setting 'SSID' $ui.PSsid.SelectedItem
+            foreach ($k in $Fields.Keys) { Write-Setting $Fields[$k] $ui[$k].Text }
+            $ui.SaveMsg.Text = '已儲存，監控幾秒內會套用'; $color = 'Good'; [void]$S.Wake.Set()
+        } catch { $ui.SaveMsg.Text = "沒有儲存：$($_.Exception.Message)" }
+    }
+    $ui.SaveMsg.SetResourceReference([Windows.Controls.TextBlock]::ForegroundProperty, $color)
+})
+
+# 更新或退版成功後，開一份新的面板再關掉自己。不能用 -WindowStyle Hidden：Windows 會把「隱藏」套到新面板上，開了卻看不見
+function Restart-Panel {
+    try {
+        Start-Process "$env:SystemRoot\System32\conhost.exe" -ErrorAction Stop -ArgumentList "--headless powershell.exe -ExecutionPolicy Bypass -File `"$(Join-Path $script:Dir 'wifi-dashboard.ps1')`""
+        $win.Close()
+    } catch { Show-Dialog '更新完成' '關掉面板再打開，就會看到新版。' }   # 開不起來就不關自己，免得什麼都不見
+}
+
+# ══════════════════════════════════════════════════════════════
+# 啟動
+# ══════════════════════════════════════════════════════════════
+
+$win.Add_SourceInitialized({ Set-TitleBar })
+Set-Theme (Test-Dark)
+
+$ps = [PowerShell]::Create().AddScript($Worker).AddArgument($S).AddArgument($script:Dir)
+[void]$ps.BeginInvoke()
+
+$script:Seen = 0; $script:Tick = 0
+$timer = New-Object Windows.Threading.DispatcherTimer
+$timer.Interval = [TimeSpan]::FromMilliseconds(300)
 $timer.Add_Tick({
-    try { Update-Status } catch {}
-    try { if ($pgHome.Visible) { Update-LogView } } catch {}
-    try { if (Update-Runs) { Update-LastPunch; if ($pgLog.Visible) { Update-PunchList $true } } } catch {}
+    if ($S.Seq -ne $script:Seen) { $script:Seen = $S.Seq; Update-View; if ($ui.Settings.IsVisible) { Update-Settings } }
+    $m = $null
+    if ($ui.Over.Visibility -ne 'Visible' -and $S.Msg.TryDequeue([ref]$m)) { Show-Dialog $m[0] $m[1] }
+    # 打卡視窗做完會停在「按任意鍵結束」，所以有結果就算打完，不等視窗關掉
+    if ($script:Punch -and ($script:Punch.HasExited -or ($S.State.Runs | Where-Object { $_.Start -gt $script:PunchAt -and $_.Kind -ne 'unknown' }))) { $script:Punch = $null; $ui.PunchBtn.IsEnabled = $true; $ui.PunchBtn.Content = '立即打卡'; [void]$S.Wake.Set() }
+    if ($S.Restart) { $S.Restart = $false; Restart-Panel; return }
+    if (++$script:Tick % 10 -eq 0) {
+        if ($ui.Adv.IsVisible) { Update-Logs }
+        $d = Test-Dark; if ($d -ne $script:Dark) { Set-Theme $d }
+        if ($script:Tick % 200 -eq 0) { Update-View }   # 每分鐘讓時間軸和「今天／明天」跟上
+    }
 })
 $timer.Start()
+$win.Add_Closed({ $timer.Stop(); $S.Stop = $true; [void]$S.Wake.Set() })
 
-$form.Add_FormClosing({ $timer.Stop() })
-
-[Fluent.Theme]::StyleWindow($form)
-Show-View 0
-Update-Status
-Update-LogView $true
-[void](Update-Runs $true); Update-LastPunch
-Update-AboutPage
-[System.Windows.Forms.Application]::Run($form)
+[void]$win.ShowDialog()

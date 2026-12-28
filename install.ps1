@@ -68,7 +68,7 @@ if ($auto) {
     Unregister-ScheduledTask -TaskName NightlyBook -Confirm:$false -ErrorAction SilentlyContinue
 }
 
-# 夜間睡眠安裝時不問也不開：有人回報睡著後早上叫不醒、打不了卡。真的要用再從控制面板「睡眠與電源」頁開
+# 夜間睡眠安裝時不問也不開：有人回報睡著後早上叫不醒、打不了卡。真的要用再從控制面板的設定頁開
 $failed = @()
 foreach ($s in $steps) {
     Write-Host "`n== $($s.Name)" -ForegroundColor Cyan

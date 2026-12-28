@@ -108,7 +108,7 @@ if (-not (Test-Path $SleepOffFlag)) {
             Log "夜間睡眠關不掉（可能是管理員建的排程），下次再試"   # 不寫旗標，明天再試
         } else {
             Log "夜間睡眠關掉（有人回報早上叫不醒）"
-            Send-Telegram "⚠️ 夜間睡眠已停用`n原因：啟用時可能無法於早上喚醒，導致無法打卡`n處理：如需使用，請至控制面板「睡眠與電源」重新啟用" -Event update -Data @{ Kind = 'sleep-reset' } | Out-Null
+            Send-Telegram "⚠️ 夜間睡眠已停用`n原因：啟用時可能無法於早上喚醒，導致無法打卡`n處理：如需使用，請至控制面板的設定重新啟用" -Event update -Data @{ Kind = 'sleep-reset' } | Out-Null
             Set-Content $SleepOffFlag (Get-Date -Format 'yyyy-MM-dd')
         }
     } else { Set-Content $SleepOffFlag (Get-Date -Format 'yyyy-MM-dd') }
